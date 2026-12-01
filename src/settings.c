@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "json.h"
+#include "system.h"
 #include <wincrypt.h>
 
 void store_init(SettingsStore *store, const wchar_t *data_directory)
@@ -289,15 +290,16 @@ bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *erro
         path_join(path, COUNTOF(path), store->data_directory, L"settings.json");
         str_fmt(temporary, COUNTOF(temporary), L"%s.tmp", path);
         EnterCriticalSection(&store->lock);
-        ok = file_write_all(temporary, utf8, length) && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
+        bool wrote = file_write_all(temporary, utf8, length);
+        ok = wrote && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
         DWORD code = GetLastError();
+        if (!wrote) DeleteFileW(temporary);
         LeaveCriticalSection(&store->lock);
         free(utf8);
         if (!ok)
         {
             wchar_t reason[300] = L"";
-            FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, reason, COUNTOF(reason), NULL);
-            str_trim(reason);
+            win_error_text(code, reason, COUNTOF(reason));
             str_fmt(error, error_cap, L"The settings file could not be written. %s", reason);
         }
     }
@@ -342,21 +344,57 @@ int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int
 {
     enum { LINES = 100 };
     wchar_t path[PATHN];
-    char *data;
-    size_t length;
     path_join(path, COUNTOF(path), store->data_directory, L"activity.jsonl");
-    if (file_read_all(path, 64 * 1024 * 1024, &data, &length) != FR_OK) return 0;
-
-    /* Find where the last 100 lines start. */
-    size_t start = length;
-    int lines = 0;
-    while (start > 0)
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER file_size;
+    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0 || (uint64_t)file_size.QuadPart > 64u * 1024 * 1024)
     {
-        if (data[start - 1] == '\n' && start != length && ++lines == LINES) break;
-        start--;
+        CloseHandle(file);
+        return 0;
     }
 
-    ActivityEntry *recent = xalloc(sizeof(ActivityEntry) * LINES);
+    /* Read only the tail of the log instead of loading the entire file into memory. */
+    char *data = NULL;
+    size_t length = 0, start = 0;
+    uint64_t window = 128u * 1024;
+    for (;;)
+    {
+        uint64_t want = (uint64_t)file_size.QuadPart < window ? (uint64_t)file_size.QuadPart : window;
+        LARGE_INTEGER offset;
+        offset.QuadPart = file_size.QuadPart - (LONGLONG)want;
+        if (!SetFilePointerEx(file, offset, NULL, FILE_BEGIN)) { free(data); CloseHandle(file); return 0; }
+        data = xrealloc(data, (size_t)want + 1);
+        length = 0;
+        while (length < (size_t)want)
+        {
+            DWORD read = 0;
+            if (!ReadFile(file, data + length, (DWORD)((size_t)want - length), &read, NULL))
+            {
+                free(data);
+                CloseHandle(file);
+                return 0;
+            }
+            if (!read) break;
+            length += read;
+        }
+        data[length] = 0;
+
+        /* Find where the last LINES lines start. */
+        start = length;
+        int lines = 0;
+        while (start > 0)
+        {
+            if (data[start - 1] == '\n' && start != length && ++lines == LINES) break;
+            start--;
+        }
+        if (lines == LINES || offset.QuadPart == 0) break;
+        window *= 2;
+    }
+    CloseHandle(file);
+
+    ActivityEntry *recent = xmalloc(sizeof(ActivityEntry) * LINES);
     int count = 0;
     for (size_t at = start; at < length && count < LINES;)
     {
@@ -380,18 +418,26 @@ int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int
     }
     free(data);
 
-    /* Newest first. Entries with the same time keep the order they were written in, latest first. */
-    int written = 0;
-    bool *used = xalloc(sizeof(bool) * LINES);
-    while (written < max_entries && written < count)
+    /* Newest first. Reverse first so chronological logs are already sorted, then stable insertion sort by timestamp. */
+    for (int i = 0; i < count / 2; i++)
     {
-        int best = -1;
-        for (int i = count - 1; i >= 0; i--)
-            if (!used[i] && (best < 0 || recent[i].time.ticks > recent[best].time.ticks)) best = i;
-        used[best] = true;
-        entries[written++] = recent[best];
+        ActivityEntry swap = recent[i];
+        recent[i] = recent[count - 1 - i];
+        recent[count - 1 - i] = swap;
     }
-    free(used);
+    for (int i = 1; i < count; i++)
+    {
+        ActivityEntry item = recent[i];
+        int j = i;
+        while (j > 0 && recent[j - 1].time.ticks < item.time.ticks)
+        {
+            recent[j] = recent[j - 1];
+            j--;
+        }
+        recent[j] = item;
+    }
+    int written = count < max_entries ? count : max_entries;
+    if (written > 0) memcpy(entries, recent, sizeof(ActivityEntry) * (size_t)written);
     free(recent);
     return written;
 }

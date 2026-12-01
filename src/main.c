@@ -27,15 +27,27 @@ static bool has_argument(int count, wchar_t **arguments, const wchar_t *name, bo
 
 static LONG WINAPI record_crash(EXCEPTION_POINTERS *exception)
 {
-    wchar_t path[PATHN], line[200];
+    wchar_t path[PATHN], previous[PATHN], line[200];
+    char utf8[512];
     DateTimeOffset now = dto_now();
     dto_format(&now, line, COUNTOF(line));
     size_t used = wcslen(line);
     str_fmt(line + used, COUNTOF(line) - used, L" Exception 0x%08lX at %p\r\n",
         exception->ExceptionRecord->ExceptionCode, exception->ExceptionRecord->ExceptionAddress);
-    path_join(path, COUNTOF(path), store.data_directory, L"crash.log");
-    char *utf8 = wide_to_utf8(line, &used);
-    file_append(path, utf8, used);
+    /* Avoid heap allocations inside an unhandled exception filter, and rotate crash.log so it never grows unbounded. */
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (bytes > 1)
+    {
+        path_join(path, COUNTOF(path), store.data_directory, L"crash.log");
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &info) &&
+            (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) > 512u * 1024)
+        {
+            path_join(previous, COUNTOF(previous), store.data_directory, L"crash.previous.log");
+            MoveFileExW(path, previous, MOVEFILE_REPLACE_EXISTING);
+        }
+        file_append(path, utf8, (size_t)(bytes - 1));
+    }
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -55,12 +67,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     {
         wchar_t error[MSGN];
         startup_set(false, error, COUNTOF(error));
+        if (arguments) LocalFree(arguments);
         return 0;
     }
 
     /* One updater per desktop session, including elevated and ordinary launches. */
     HANDLE mutex = CreateMutexW(NULL, TRUE, INSTANCE_MUTEX);
-    if (!mutex) return 0;
+    if (!mutex) { if (arguments) LocalFree(arguments); return 0; }
     bool first = GetLastError() != ERROR_ALREADY_EXISTS;
     if (!first && has_argument(count, arguments, L"--elevated-handoff", false))
     {
@@ -77,9 +90,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
             CloseHandle(existing);
         }
         CloseHandle(mutex);
+        if (arguments) LocalFree(arguments);
         return 0;
     }
     HANDLE show_event = CreateEventW(NULL, FALSE, FALSE, SHOW_EVENT), show_wait = NULL;
+    bool start_in_tray = has_argument(count, arguments, L"--tray", true);
+    if (arguments) LocalFree(arguments);
 
     store_init(&store, NULL);
     SetUnhandledExceptionFilter(record_crash);
@@ -91,7 +107,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     coordinator_init(&coordinator, &settings, &store, providers_interface(&providers));
 
     int exit_code = 1;
-    if (main_window_create(instance, &settings, &store, &coordinator, has_argument(count, arguments, L"--tray", true), show_command))
+    if (main_window_create(instance, &settings, &store, &coordinator, start_in_tray, show_command))
     {
         if (show_event) RegisterWaitForSingleObject(&show_wait, show_event, show_requested, NULL, INFINITE, WT_EXECUTEDEFAULT);
         MSG message;
@@ -103,6 +119,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
         }
         exit_code = (int)message.wParam;
     }
+    main_window_shutdown();
+    store_destroy(&store);
     if (show_wait) UnregisterWaitEx(show_wait, INVALID_HANDLE_VALUE);
     if (show_event) CloseHandle(show_event);
     ReleaseMutex(mutex);

@@ -16,16 +16,18 @@
 int proc_find(const wchar_t *name, DWORD *ids, int max_ids)
 {
     int found = 0;
+    size_t name_len = wcslen(name);
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W entry;
     entry.dwSize = sizeof(entry);
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
     {
-        wchar_t program[MAX_PATH];
-        str_copy(program, COUNTOF(program), entry.szExeFile);
-        if (str_iends(program, L".exe")) program[wcslen(program) - 4] = 0;
-        if (!str_ieq(program, name)) continue;
+        size_t exe_len = wcslen(entry.szExeFile);
+        if (exe_len >= 4 && CompareStringOrdinal(entry.szExeFile + exe_len - 4, 4, L".exe", 4, TRUE) == CSTR_EQUAL)
+            exe_len -= 4;
+        if (exe_len != name_len || CompareStringOrdinal(entry.szExeFile, (int)exe_len, name, (int)name_len, TRUE) != CSTR_EQUAL)
+            continue;
         if (found < max_ids) ids[found] = entry.th32ProcessID;
         found++;
     }
@@ -42,6 +44,48 @@ bool proc_image_path(DWORD id, wchar_t *dst, size_t cap)
     bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != 0;
     CloseHandle(process);
     if (ok) str_copy(dst, cap, path);
+    return ok;
+}
+
+bool proc_command_line(DWORD id, wchar_t **out)
+{
+    typedef struct NtUnicodeString { USHORT length, maximum_length; PWSTR buffer; } NtUnicodeString;
+    typedef LONG (NTAPI *NtQueryInformationProcessFn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    enum { PROCESS_COMMAND_LINE_INFO = 60 };
+    *out = NULL;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    NtQueryInformationProcessFn query = ntdll ? (NtQueryInformationProcessFn)GetProcAddress(ntdll, "NtQueryInformationProcess") : NULL;
+    if (!query) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!process) return false;
+
+    BYTE stack[2048];
+    BYTE *buffer = stack;
+    ULONG size = sizeof(stack), needed = 0;
+    LONG status = query(process, PROCESS_COMMAND_LINE_INFO, buffer, size, &needed);
+    if (!NT_SUCCESS(status) && needed > size && needed <= 1024 * 1024)
+    {
+        buffer = xmalloc(needed);
+        size = needed;
+        status = query(process, PROCESS_COMMAND_LINE_INFO, buffer, size, &needed);
+    }
+    CloseHandle(process);
+
+    bool ok = false;
+    if (NT_SUCCESS(status))
+    {
+        const NtUnicodeString *value = (const NtUnicodeString *)buffer;
+        if (value->buffer && value->length > 0)
+        {
+            size_t chars = value->length / sizeof(wchar_t);
+            wchar_t *copy = xmalloc((chars + 1) * sizeof(wchar_t));
+            memcpy(copy, value->buffer, chars * sizeof(wchar_t));
+            copy[chars] = 0;
+            *out = copy;
+            ok = true;
+        }
+    }
+    if (buffer != stack) free(buffer);
     return ok;
 }
 
@@ -115,16 +159,27 @@ static void build_command_line(StrBuf *command_line, const wchar_t *program, con
 
 static void drain_pipe(HANDLE pipe, ProcResult *result, size_t *capacity)
 {
+    enum { MAX_CAPTURE = 16 * 1024 * 1024 };
+    char discard[4096];
     for (;;)
     {
         DWORD available = 0, read = 0;
         if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL) || !available) return;
-        if (result->output_length + available + 1 > *capacity)
+        if (result->output_length >= MAX_CAPTURE)
         {
-            *capacity = (result->output_length + available + 1) * 2;
+            /* Keep draining the pipe so the child never blocks on a full buffer, without growing memory forever. */
+            DWORD chunk = available > sizeof(discard) ? sizeof(discard) : available;
+            if (!ReadFile(pipe, discard, chunk, &read, NULL) || !read) return;
+            continue;
+        }
+        DWORD take = available;
+        if (take > MAX_CAPTURE - result->output_length) take = (DWORD)(MAX_CAPTURE - result->output_length);
+        if (result->output_length + take + 1 > *capacity)
+        {
+            *capacity = (result->output_length + take + 1) * 2;
             result->output = xrealloc(result->output, *capacity);
         }
-        if (!ReadFile(pipe, result->output + result->output_length, available, &read, NULL) || !read) return;
+        if (!ReadFile(pipe, result->output + result->output_length, take, &read, NULL) || !read) return;
         result->output_length += read;
         result->output[result->output_length] = 0;
     }
@@ -163,21 +218,34 @@ ProcStatus proc_run(const wchar_t *program, const wchar_t *const *arguments, int
     CloseHandle(process.hThread);
 
     ProcStatus status = PROC_OK;
-    size_t capacity = 0;
-    ULONGLONG started_at = GetTickCount64();
-    for (;;)
+    if (!capture)
     {
-        if (capture) drain_pipe(read_pipe, result, &capacity);
-        if (WaitForSingleObject(process.hProcess, capture ? 50 : 500) == WAIT_OBJECT_0)
-        {
-            if (capture) drain_pipe(read_pipe, result, &capacity);
-            break;
-        }
-        if (GetTickCount64() - started_at >= timeout_ms)
+        if (WaitForSingleObject(process.hProcess, timeout_ms) != WAIT_OBJECT_0)
         {
             if (kill_on_timeout) TerminateProcess(process.hProcess, 1);
             status = PROC_TIMED_OUT;
-            break;
+        }
+    }
+    else
+    {
+        size_t capacity = 0;
+        ULONGLONG started_at = GetTickCount64();
+        for (;;)
+        {
+            drain_pipe(read_pipe, result, &capacity);
+            ULONGLONG elapsed = GetTickCount64() - started_at;
+            DWORD wait = elapsed >= timeout_ms ? 0 : (timeout_ms - elapsed < 50 ? (DWORD)(timeout_ms - elapsed) : 50);
+            if (WaitForSingleObject(process.hProcess, wait) == WAIT_OBJECT_0)
+            {
+                drain_pipe(read_pipe, result, &capacity);
+                break;
+            }
+            if (GetTickCount64() - started_at >= timeout_ms)
+            {
+                if (kill_on_timeout) TerminateProcess(process.hProcess, 1);
+                status = PROC_TIMED_OUT;
+                break;
+            }
         }
     }
     if (status == PROC_OK) GetExitCodeProcess(process.hProcess, &result->exit_code);
@@ -254,6 +322,27 @@ DWORD service_state(const wchar_t *name)
 
 bool service_running(const wchar_t *name) { return service_state(name) == SERVICE_RUNNING; }
 
+bool service_wait_state(const wchar_t *name, DWORD desired_state, DWORD timeout_ms, DWORD poll_ms)
+{
+    SC_HANDLE manager, service = open_service(name, SERVICE_QUERY_STATUS, &manager);
+    if (!service) return false;
+    ULONGLONG started = GetTickCount64();
+    bool reached = false;
+    for (;;)
+    {
+        SERVICE_STATUS status;
+        if (!QueryServiceStatus(service, &status)) break;
+        if (status.dwCurrentState == desired_state) { reached = true; break; }
+        ULONGLONG elapsed = GetTickCount64() - started;
+        if (elapsed >= timeout_ms) break;
+        DWORD remaining = (DWORD)(timeout_ms - elapsed);
+        Sleep(remaining < poll_ms ? remaining : poll_ms);
+    }
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return reached;
+}
+
 DWORD service_stop(const wchar_t *name)
 {
     SC_HANDLE manager, service = open_service(name, SERVICE_STOP, &manager);
@@ -282,12 +371,28 @@ bool reg_read_string(HKEY root, const wchar_t *key, REGSAM view, const wchar_t *
     HKEY handle;
     if (cap) dst[0] = 0;
     if (RegOpenKeyExW(root, key, 0, KEY_QUERY_VALUE | view, &handle) != ERROR_SUCCESS) return false;
-    wchar_t *buffer = xalloc(sizeof(wchar_t) * 8192);
-    DWORD size = sizeof(wchar_t) * 8192;
-    bool ok = RegGetValueW(handle, NULL, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, buffer, &size) == ERROR_SUCCESS;
+    wchar_t stack[1024];
+    DWORD size = sizeof(stack);
+    LONG status = RegGetValueW(handle, NULL, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, stack, &size);
+    bool ok = false;
+    if (status == ERROR_SUCCESS)
+    {
+        str_copy(dst, cap, stack);
+        ok = true;
+    }
+    else if (status == ERROR_MORE_DATA && size <= 1024 * 1024)
+    {
+        wchar_t *buffer = xmalloc(size + sizeof(wchar_t));
+        status = RegGetValueW(handle, NULL, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, buffer, &size);
+        if (status == ERROR_SUCCESS)
+        {
+            buffer[size / sizeof(wchar_t)] = 0;
+            str_copy(dst, cap, buffer);
+            ok = true;
+        }
+        free(buffer);
+    }
     RegCloseKey(handle);
-    if (ok) str_copy(dst, cap, buffer);
-    free(buffer);
     return ok;
 }
 
@@ -310,7 +415,7 @@ bool file_hash(const wchar_t *path, HashKind kind, wchar_t *hex, size_t cap)
     bool ok = false;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (file == INVALID_HANDLE_VALUE) return false;
-    BYTE *buffer = xalloc(1 << 16);
+    BYTE *buffer = xmalloc(1 << 16);
     if (NT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, kind == HASH_SHA1 ? BCRYPT_SHA1_ALGORITHM : BCRYPT_SHA256_ALGORITHM, NULL, 0)) &&
         NT_SUCCESS(BCryptCreateHash(algorithm, &hash, NULL, 0, NULL, 0, 0)))
     {
@@ -329,7 +434,13 @@ bool file_hash(const wchar_t *path, HashKind kind, wchar_t *hex, size_t cap)
     CloseHandle(file);
     free(buffer);
     if (!ok || cap < digest_size * 2 + 1) return false;
-    for (DWORD i = 0; i < digest_size; i++) str_fmt(hex + i * 2, cap - i * 2, L"%02X", digest[i]);
+    static const wchar_t hex_upper[] = L"0123456789ABCDEF";
+    for (DWORD i = 0; i < digest_size; i++)
+    {
+        hex[i * 2] = hex_upper[digest[i] >> 4];
+        hex[i * 2 + 1] = hex_upper[digest[i] & 15];
+    }
+    hex[digest_size * 2] = 0;
     return true;
 }
 
@@ -394,8 +505,14 @@ void new_guid_text(wchar_t *dst, size_t cap)
         bytes[8] = (BYTE)GetCurrentProcessId();
         bytes[9] = (BYTE)GetCurrentThreadId();
     }
-    if (cap) dst[0] = 0;
-    for (int i = 0; i < 16 && (size_t)i * 2 + 3 <= cap; i++) str_fmt(dst + i * 2, cap - (size_t)i * 2, L"%02x", bytes[i]);
+    static const wchar_t hex_lower[] = L"0123456789abcdef";
+    size_t out = 0;
+    for (int i = 0; i < 16 && out + 3 <= cap; i++)
+    {
+        dst[out++] = hex_lower[bytes[i] >> 4];
+        dst[out++] = hex_lower[bytes[i] & 15];
+    }
+    if (cap) dst[out] = 0;
 }
 
 void win_error_text(DWORD code, wchar_t *dst, size_t cap)

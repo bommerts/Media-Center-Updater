@@ -57,7 +57,7 @@ static UINT dpi = 96;
 static Theme theme;
 static HFONT fonts[FONT_COUNT];
 static int line_heights[FONT_COUNT];
-static HBRUSH surface_brushes[SURFACE_COUNT], field_brush;
+static HBRUSH surface_brushes[SURFACE_COUNT], field_brush, stroke_brush;
 static ULONG_PTR gdiplus_token;
 static HWND tooltips;
 
@@ -74,6 +74,8 @@ int ui_px(int value) { return MulDiv(value, (int)dpi, 96); }
 const Theme *ui_theme(void) { return &theme; }
 HFONT ui_font(FontId id) { return fonts[id]; }
 int ui_line_height(FontId id) { return line_heights[id]; }
+HBRUSH ui_surface_brush(Surface surface) { return surface_brushes[surface]; }
+HBRUSH ui_stroke_brush(void) { return stroke_brush; }
 
 void ui_init(void)
 {
@@ -109,10 +111,11 @@ void ui_init(void)
 
 void ui_shutdown(void)
 {
-    for (int i = 0; i < FONT_COUNT; i++) if (fonts[i]) DeleteObject(fonts[i]);
-    for (int i = 0; i < SURFACE_COUNT; i++) if (surface_brushes[i]) DeleteObject(surface_brushes[i]);
-    if (field_brush) DeleteObject(field_brush);
-    if (gdiplus_token) GdiplusShutdown(gdiplus_token);
+    for (int i = 0; i < FONT_COUNT; i++) if (fonts[i]) { DeleteObject(fonts[i]); fonts[i] = NULL; }
+    for (int i = 0; i < SURFACE_COUNT; i++) if (surface_brushes[i]) { DeleteObject(surface_brushes[i]); surface_brushes[i] = NULL; }
+    if (field_brush) { DeleteObject(field_brush); field_brush = NULL; }
+    if (stroke_brush) { DeleteObject(stroke_brush); stroke_brush = NULL; }
+    if (gdiplus_token) { GdiplusShutdown(gdiplus_token); gdiplus_token = 0; }
 }
 
 void ui_set_dpi(UINT value)
@@ -206,6 +209,8 @@ void ui_set_theme(bool dark)
     }
     if (field_brush) DeleteObject(field_brush);
     field_brush = CreateSolidBrush(theme.field);
+    if (stroke_brush) DeleteObject(stroke_brush);
+    stroke_brush = CreateSolidBrush(theme.card_stroke);
     if (set_preferred_app_mode) set_preferred_app_mode(dark ? 2 : 3);
     if (flush_menu_themes) flush_menu_themes();
 }
@@ -300,13 +305,16 @@ void ui_set_selected(HWND tab, bool selected)
     InvalidateRect(tab, NULL, TRUE);
 }
 
-void ui_set_text(HWND control, const wchar_t *text)
+bool ui_set_text(HWND control, const wchar_t *text)
 {
     int length = GetWindowTextLengthW(control);
-    wchar_t *current = xalloc(((size_t)length + 2) * sizeof(wchar_t));
+    wchar_t stack[512];
+    wchar_t *current = length < (int)COUNTOF(stack) ? stack : xmalloc(((size_t)length + 2) * sizeof(wchar_t));
     GetWindowTextW(control, current, length + 1);
-    if (wcscmp(current, text) != 0) SetWindowTextW(control, text);
-    free(current);
+    bool changed = wcscmp(current, text) != 0;
+    if (changed) SetWindowTextW(control, text);
+    if (current != stack) free(current);
+    return changed;
 }
 
 void ui_add_tooltip(HWND control, const wchar_t *text)
@@ -350,10 +358,10 @@ void ui_refresh_controls(HWND root)
     RedrawWindow(root, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-static wchar_t *control_text(HWND control, int *length)
+static wchar_t *control_text(HWND control, wchar_t *stack, size_t stack_cap, int *length)
 {
     *length = GetWindowTextLengthW(control);
-    wchar_t *text = xalloc(((size_t)*length + 2) * sizeof(wchar_t));
+    wchar_t *text = *length < (int)stack_cap ? stack : xmalloc(((size_t)*length + 2) * sizeof(wchar_t));
     *length = GetWindowTextW(control, text, *length + 1);
     return text;
 }
@@ -361,7 +369,8 @@ static wchar_t *control_text(HWND control, int *length)
 int ui_text_height(HWND control, int width)
 {
     int length;
-    wchar_t *text = control_text(control, &length);
+    wchar_t stack[512];
+    wchar_t *text = control_text(control, stack, COUNTOF(stack), &length);
     RECT rect = { 0, 0, width > 1 ? width : 1, 0 };
     if (length)
     {
@@ -371,21 +380,22 @@ int ui_text_height(HWND control, int width)
         SelectObject(dc, previous);
         ReleaseDC(control, dc);
     }
-    free(text);
+    if (text != stack) free(text);
     return rect.bottom;
 }
 
 SIZE ui_text_size(HWND control)
 {
     int length;
-    wchar_t *text = control_text(control, &length);
+    wchar_t stack[512];
+    wchar_t *text = control_text(control, stack, COUNTOF(stack), &length);
     RECT rect = { 0, 0, 0, 0 };
     HDC dc = GetDC(control);
     HGDIOBJ previous = SelectObject(dc, (HFONT)SendMessageW(control, WM_GETFONT, 0, 0));
     DrawTextW(dc, length ? text : L" ", length ? length : 1, &rect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, previous);
     ReleaseDC(control, dc);
-    free(text);
+    if (text != stack) free(text);
     SIZE size = { length ? rect.right : 0, rect.bottom };
     return size;
 }
@@ -718,7 +728,13 @@ bool ui_on_notify(const NMHDR *header, LRESULT *result)
     LONG_PTR data = GetWindowLongPtrW(header->hwndFrom, GWLP_USERDATA);
     if ((data & TAG_MASK) != TAG_BUTTON) return false;
     const NMCUSTOMDRAW *draw = (const NMCUSTOMDRAW *)header;
-    if (draw->dwDrawStage != CDDS_PREERASE && draw->dwDrawStage != CDDS_PREPAINT) return false;
+    if (draw->dwDrawStage == CDDS_PREERASE)
+    {
+        /* Skip Windows' default erase; CDDS_PREPAINT paints the full surface once. */
+        *result = CDRF_SKIPDEFAULT;
+        return true;
+    }
+    if (draw->dwDrawStage != CDDS_PREPAINT) return false;
     /* The whole button is drawn here, so Windows draws nothing of its own. */
     draw_button(header->hwndFrom, draw->hdc, draw->uItemState, data);
     *result = CDRF_SKIPDEFAULT;

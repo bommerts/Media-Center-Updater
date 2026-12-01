@@ -8,6 +8,8 @@
 /* Ids of running processes whose program name (without ".exe") matches. Returns the total found. */
 int proc_find(const wchar_t *name, DWORD *ids, int max_ids);
 bool proc_image_path(DWORD id, wchar_t *dst, size_t cap);
+/* Reads a process's command line directly from Windows. On success, free `*out` with free(). */
+bool proc_command_line(DWORD id, wchar_t **out);
 /* True when the process runs under the same Windows account as this one. `known` is false when that cannot be told. */
 bool proc_same_user(DWORD id, bool *known);
 void proc_append_argument(StrBuf *command_line, const wchar_t *argument);
@@ -30,6 +32,8 @@ bool current_user_sid(wchar_t *dst, size_t cap);
 /* The service's current state (SERVICE_RUNNING, SERVICE_STOPPED, ...), or 0 when it does not exist or cannot be queried. */
 DWORD service_state(const wchar_t *name);
 bool service_running(const wchar_t *name);
+/* Waits up to `timeout_ms` for the service to reach `desired_state`, polling every `poll_ms`. */
+bool service_wait_state(const wchar_t *name, DWORD desired_state, DWORD timeout_ms, DWORD poll_ms);
 /* Both return 0 on success (or when the service is already in that state), otherwise the Windows error code. */
 DWORD service_start(const wchar_t *name);
 DWORD service_stop(const wchar_t *name);

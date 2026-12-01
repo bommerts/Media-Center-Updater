@@ -51,6 +51,7 @@ typedef struct Panel
 {
     HWND window;
     int scroll, content_height;
+    bool dirty;
     Decor decor[160], previous[160];
     int decor_count, previous_count;
 } Panel;
@@ -157,11 +158,10 @@ static void enable(HWND control, bool enabled)
     if ((IsWindowEnabled(control) != 0) != enabled) EnableWindow(control, enabled);
 }
 
-/* Sets a label's text and lays the tab out again, since wrapped text may need a different height. */
+/* Sets a label's text and lays the tab out again only when the text actually changed. */
 static void set_text(HWND control, const wchar_t *text)
 {
-    ui_set_text(control, text);
-    request_layout();
+    if (ui_set_text(control, text)) request_layout();
 }
 
 static void get_text(HWND control, wchar_t *dst, int cap, bool trim)
@@ -524,9 +524,10 @@ static void layout_settings(Panel *panel, int width)
     y += h + S(16);
     y = layout_timing(panel, &W.schedule_timing, cx, y, cw);
     bx = button_width(W.schedule_check_now);
-    h = maximum(ui_text_height(W.schedule_detail, cw - bx - S(12)), button_height);
-    place(panel, W.schedule_detail, cx, y + (h - ui_text_height(W.schedule_detail, cw - bx - S(12))) / 2, cw - bx - S(12),
-        ui_text_height(W.schedule_detail, cw - bx - S(12)));
+    int detail_width = cw - bx - S(12);
+    int detail_height = ui_text_height(W.schedule_detail, detail_width);
+    h = maximum(detail_height, button_height);
+    place(panel, W.schedule_detail, cx, y + (h - detail_height) / 2, detail_width, detail_height);
     place(panel, W.schedule_check_now, cx + cw - bx, y + (h - button_height) / 2, bx, button_height);
     y += h + S(16);
     y += place_text(panel, W.schedule_note, cx, y, cw) + pad;
@@ -555,8 +556,8 @@ static void layout_settings(Panel *panel, int width)
         place(panel, W.pulsarr_key_show, cx + key_width - find_width - show_width - S(8), y, show_width, button_height);
         place(panel, W.find_pulsarr_key, cx + key_width - find_width, y, find_width, button_height);
         y += button_height;
-        h = ui_text_height(W.pulsarr_key_status, key_width);
-        if (h) y += S(6) + place_text(panel, W.pulsarr_key_status, cx, y + S(6), key_width);
+        h = place_text(panel, W.pulsarr_key_status, cx, y + S(6), key_width);
+        if (h) y += S(6) + h;
     }
     else y -= S(8);
     y += pad;
@@ -611,17 +612,19 @@ static void layout_settings(Panel *panel, int width)
     h = place_text(panel, W.app_update_next, cx, y, cw);
     if (h) y += h + S(16);
     bx = cx;
-    place(panel, W.app_update_check, bx, y, button_width(W.app_update_check), button_height);
-    bx += button_width(W.app_update_check) + S(12);
+    int check_btn_w = button_width(W.app_update_check);
+    place(panel, W.app_update_check, bx, y, check_btn_w, button_height);
+    bx += check_btn_w + S(12);
     if (is_shown(W.app_update_install))
     {
-        place(panel, W.app_update_install, bx, y, button_width(W.app_update_install), button_height);
-        bx += button_width(W.app_update_install) + S(12);
+        int install_btn_w = button_width(W.app_update_install);
+        place(panel, W.app_update_install, bx, y, install_btn_w, button_height);
+        bx += install_btn_w + S(12);
     }
     place(panel, W.app_update_ring, bx, y + (button_height - S(22)) / 2, S(22), S(22));
     y += button_height;
-    h = ui_text_height(W.app_update_status, cw);
-    if (h) y += S(16) + place_text(panel, W.app_update_status, cx, y + S(16), cw);
+    h = place_text(panel, W.app_update_status, cx, y + S(16), cw);
+    if (h) y += S(16) + h;
     y += pad;
     panel->decor[card].rect.bottom = y;
     y += S(18);
@@ -651,14 +654,16 @@ static void layout_settings(Panel *panel, int width)
         }
     }
     bx = cx;
-    place(panel, W.find_keys, bx, y, button_width(W.find_keys), button_height);
-    bx += button_width(W.find_keys) + S(12);
-    place(panel, W.save_connections, bx, y, button_width(W.save_connections), button_height);
-    bx += button_width(W.save_connections) + S(12);
+    int find_keys_w = button_width(W.find_keys);
+    int save_conn_w = button_width(W.save_connections);
+    place(panel, W.find_keys, bx, y, find_keys_w, button_height);
+    bx += find_keys_w + S(12);
+    place(panel, W.save_connections, bx, y, save_conn_w, button_height);
+    bx += save_conn_w + S(12);
     place(panel, W.key_search_ring, bx, y + (button_height - S(22)) / 2, S(22), S(22));
     y += button_height;
-    h = ui_text_height(W.key_search_status, cw);
-    if (h) y += S(16) + place_text(panel, W.key_search_status, cx, y + S(16), cw);
+    h = place_text(panel, W.key_search_status, cx, y + S(16), cw);
+    if (h) y += S(16) + h;
     y += pad;
     panel->decor[card].rect.bottom = y;
     y += S(18);
@@ -697,6 +702,7 @@ static void layout_panel(int index)
     RECT client;
     GetClientRect(panel->window, &client);
     if (client.right <= 0) return;
+    panel->dirty = false;
     int scroll_before = panel->scroll;
     for (int pass = 0; pass < 2; pass++)
     {
@@ -756,8 +762,8 @@ static void layout_all(void)
 {
     W.layout_pending = false;
     layout_window();
-    layout_panel(0);
-    layout_panel(1);
+    W.panels[0].dirty = W.panels[1].dirty = true;
+    layout_panel(W.tab);
 }
 
 static void request_layout(void)
@@ -801,22 +807,27 @@ static void ensure_visible(HWND control)
 static void paint_panel(Panel *panel)
 {
     PAINTSTRUCT paint;
-    RECT client;
     const Theme *theme = ui_theme();
     HDC target = BeginPaint(panel->window, &paint);
-    GetClientRect(panel->window, &client);
+    int pw = paint.rcPaint.right - paint.rcPaint.left, ph = paint.rcPaint.bottom - paint.rcPaint.top;
+    if (pw <= 0 || ph <= 0)
+    {
+        EndPaint(panel->window, &paint);
+        return;
+    }
     HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, pw, ph);
     HGDIOBJ previous = SelectObject(dc, bitmap);
-    HBRUSH page = CreateSolidBrush(theme->surface[SURFACE_PAGE]);
-    FillRect(dc, &client, page);
-    DeleteObject(page);
+    SetViewportOrgEx(dc, -paint.rcPaint.left, -paint.rcPaint.top, NULL);
+    FillRect(dc, &paint.rcPaint, ui_surface_brush(SURFACE_PAGE));
     for (int i = 0; i < panel->decor_count; i++)
     {
         const Decor *decor = &panel->decor[i];
         RECT rect = decor->rect;
         OffsetRect(&rect, 0, -panel->scroll);
-        if (rect.bottom < paint.rcPaint.top || rect.top > paint.rcPaint.bottom) continue;
+        if (rect.bottom < paint.rcPaint.top || rect.top > paint.rcPaint.bottom ||
+            rect.right < paint.rcPaint.left || rect.left > paint.rcPaint.right)
+            continue;
         switch (decor->kind)
         {
         case DECOR_CARD:
@@ -835,8 +846,8 @@ static void paint_panel(Panel *panel)
             break;
         }
     }
-    BitBlt(target, paint.rcPaint.left, paint.rcPaint.top, paint.rcPaint.right - paint.rcPaint.left,
-        paint.rcPaint.bottom - paint.rcPaint.top, dc, paint.rcPaint.left, paint.rcPaint.top, SRCCOPY);
+    SetViewportOrgEx(dc, 0, 0, NULL);
+    BitBlt(target, paint.rcPaint.left, paint.rcPaint.top, pw, ph, dc, 0, 0, SRCCOPY);
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -849,7 +860,12 @@ static LRESULT CALLBACK panel_proc(HWND window, UINT message, WPARAM wparam, LPA
     switch (message)
     {
     case WM_SIZE:
-        if (panel->window) layout_panel((int)(panel - W.panels));
+        if (panel->window)
+        {
+            int index = (int)(panel - W.panels);
+            if (index == W.tab) layout_panel(index);
+            else panel->dirty = true;
+        }
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -1689,6 +1705,7 @@ static void change_interval(const TimingControls *controls, int delta)
 static void select_tab(int tab)
 {
     W.tab = tab;
+    if (W.panels[tab].dirty) layout_panel(tab);
     for (int i = 0; i < 2; i++)
     {
         ui_set_selected(W.tabs[i], i == tab);
@@ -1816,6 +1833,7 @@ static void on_command(int id, int code, HWND control)
                 str_copy(program(APP_PULSARR)->api_key, KEYN, text);
                 save_settings(false);
             }
+            SecureZeroMemory(text, sizeof(text));
         }
         break;
     case ID_PULSARR_KEY_SHOW: toggle_reveal(W.pulsarr_key, W.pulsarr_key_show); break;
@@ -1855,21 +1873,27 @@ static void paint_window(void)
 {
     PAINTSTRUCT paint;
     RECT client;
-    const Theme *theme = ui_theme();
     HDC target = BeginPaint(W.window, &paint);
+    int pw = paint.rcPaint.right - paint.rcPaint.left, ph = paint.rcPaint.bottom - paint.rcPaint.top;
+    if (pw <= 0 || ph <= 0)
+    {
+        EndPaint(W.window, &paint);
+        return;
+    }
     GetClientRect(W.window, &client);
     HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, pw, ph);
     HGDIOBJ previous = SelectObject(dc, bitmap);
-    HBRUSH page = CreateSolidBrush(theme->surface[SURFACE_PAGE]), line = CreateSolidBrush(theme->card_stroke);
-    FillRect(dc, &client, page);
-    ui_logo(dc, S(32), S(28), S(52));
+    SetViewportOrgEx(dc, -paint.rcPaint.left, -paint.rcPaint.top, NULL);
+    FillRect(dc, &paint.rcPaint, ui_surface_brush(SURFACE_PAGE));
+    int lx = S(32), ly = S(28), ls = S(52);
+    if (paint.rcPaint.left < lx + ls && paint.rcPaint.right > lx && paint.rcPaint.top < ly + ls && paint.rcPaint.bottom > ly)
+        ui_logo(dc, lx, ly, ls);
     int footer_height = S(12) * 2 + ui_line_height(FONT_CAPTION);
     RECT border = { 0, client.bottom - footer_height, client.right, client.bottom - footer_height + 1 };
-    FillRect(dc, &border, line);
-    BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
-    DeleteObject(page);
-    DeleteObject(line);
+    FillRect(dc, &border, ui_stroke_brush());
+    SetViewportOrgEx(dc, 0, 0, NULL);
+    BitBlt(target, paint.rcPaint.left, paint.rcPaint.top, pw, ph, dc, 0, 0, SRCCOPY);
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -2362,4 +2386,9 @@ bool main_window_handle_message(MSG *message)
     if (message->message == WM_KEYDOWN && (message->wParam == VK_TAB || (message->wParam >= VK_LEFT && message->wParam <= VK_DOWN)))
         ensure_visible(GetFocus());
     return handled;
+}
+
+void main_window_shutdown(void)
+{
+    ui_shutdown();
 }

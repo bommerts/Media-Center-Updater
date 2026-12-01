@@ -387,6 +387,49 @@ static int read_pending(ApplicationId id, Pending *out, Err *err)
     return 1;
 }
 
+static int read_installation_entry(HKEY root, REGSAM view, HKEY entries, const wchar_t *name, ApplicationId id,
+    Installation *out, Err *err)
+{
+    wchar_t directory[PATHN], uninstall[PATHN * 2];
+    reg_read_string(entries, name, 0, L"InstallLocation", directory, COUNTOF(directory));
+    str_trim_chars(directory, L"\"");
+    if (id == APP_SABNZBD)
+    {
+        wchar_t registered[PATHN];
+        if (reg_read_string(root, L"SOFTWARE\\SABnzbd", view, NULL, registered, COUNTOF(registered)))
+            str_copy(directory, COUNTOF(directory), registered);
+    }
+    if (!directory[0])
+    {
+        reg_read_string(entries, name, 0, L"UninstallString", uninstall, COUNTOF(uninstall));
+        wchar_t *program = uninstall;
+        if (uninstall[0] == L'"')
+        {
+            program++;
+            wchar_t *closing = wcschr(program, L'"');
+            if (closing) *closing = 0;
+        }
+        if (!str_blank(program) && str_iends(program, L".exe")) path_dirname(directory, COUNTOF(directory), program);
+    }
+    if (!directory[0] && id == APP_PLEX)
+    {
+        wchar_t program_files[PATHN] = L"", plex[PATHN];
+        GetEnvironmentVariableW(view == KEY_WOW64_64KEY ? L"ProgramW6432" : L"ProgramFiles(x86)", program_files, PATHN);
+        path_join(plex, COUNTOF(plex), program_files, L"Plex");
+        path_join(directory, COUNTOF(directory), plex, L"Plex Media Server");
+    }
+    if (!path_is_absolute(directory))
+    {
+        err_set(err, ERR_PROVIDER, L"The application's registered installation directory is not an absolute path.");
+        return -1;
+    }
+    reg_read_string(entries, name, 0, L"DisplayVersion", out->version, COUNTOF(out->version));
+    path_join(out->executable, COUNTOF(out->executable), directory,
+        id == APP_PLEX ? L"Plex Media Server.exe" : id == APP_SABNZBD ? L"SABnzbd.exe" : L"pulsarr-service.exe");
+    out->has_tasks = reg_read_string(entries, name, 0, L"Inno Setup: Selected Tasks", out->selected_tasks, COUNTOF(out->selected_tasks));
+    return 1;
+}
+
 /* Returns 1 with the installation, 0 when the app is not installed, -1 on an unsafe registration. */
 static int find_installation(ApplicationId id, Installation *out, Err *err)
 {
@@ -398,61 +441,30 @@ static int find_installation(ApplicationId id, Installation *out, Err *err)
     {
         HKEY entries;
         if (RegOpenKeyExW(hives[h], UNINSTALL_ROOT, 0, KEY_READ | views[v], &entries) != ERROR_SUCCESS) continue;
+        if (id != APP_PLEX)
+        {
+            const wchar_t *known = id == APP_SABNZBD ? L"SABnzbd" : PULSARR_KEY;
+            if (reg_key_exists(entries, known, 0))
+            {
+                int found = read_installation_entry(hives[h], views[v], entries, known, id, out, err);
+                RegCloseKey(entries);
+                return found;
+            }
+            RegCloseKey(entries);
+            continue;
+        }
         for (DWORD index = 0;; index++)
         {
-            wchar_t name[256], display[512], directory[PATHN], uninstall[PATHN * 2];
+            wchar_t name[256], display[512];
             DWORD size = COUNTOF(name);
             LONG status = RegEnumKeyExW(entries, index, name, &size, NULL, NULL, NULL, NULL);
             if (status == ERROR_NO_MORE_ITEMS) break;
             if (status != ERROR_SUCCESS) continue;
-            bool match;
-            if (id == APP_PLEX)
-            {
-                reg_read_string(entries, name, 0, L"DisplayName", display, COUNTOF(display));
-                match = str_istarts(display, L"Plex Media Server") && (display[17] == 0 || display[17] == L' ');
-            }
-            else match = str_ieq(name, id == APP_SABNZBD ? L"SABnzbd" : PULSARR_KEY);
-            if (!match) continue;
-
-            reg_read_string(entries, name, 0, L"InstallLocation", directory, COUNTOF(directory));
-            str_trim_chars(directory, L"\"");
-            if (id == APP_SABNZBD)
-            {
-                wchar_t registered[PATHN];
-                if (reg_read_string(hives[h], L"SOFTWARE\\SABnzbd", views[v], NULL, registered, COUNTOF(registered)))
-                    str_copy(directory, COUNTOF(directory), registered);
-            }
-            if (!directory[0])
-            {
-                reg_read_string(entries, name, 0, L"UninstallString", uninstall, COUNTOF(uninstall));
-                wchar_t *program = uninstall;
-                if (uninstall[0] == L'"')
-                {
-                    program++;
-                    wchar_t *closing = wcschr(program, L'"');
-                    if (closing) *closing = 0;
-                }
-                if (!str_blank(program) && str_iends(program, L".exe")) path_dirname(directory, COUNTOF(directory), program);
-            }
-            if (!directory[0] && id == APP_PLEX)
-            {
-                wchar_t program_files[PATHN] = L"", plex[PATHN];
-                GetEnvironmentVariableW(views[v] == KEY_WOW64_64KEY ? L"ProgramW6432" : L"ProgramFiles(x86)", program_files, PATHN);
-                path_join(plex, COUNTOF(plex), program_files, L"Plex");
-                path_join(directory, COUNTOF(directory), plex, L"Plex Media Server");
-            }
-            if (!path_is_absolute(directory))
-            {
-                RegCloseKey(entries);
-                err_set(err, ERR_PROVIDER, L"The application's registered installation directory is not an absolute path.");
-                return -1;
-            }
-            reg_read_string(entries, name, 0, L"DisplayVersion", out->version, COUNTOF(out->version));
-            path_join(out->executable, COUNTOF(out->executable), directory,
-                id == APP_PLEX ? L"Plex Media Server.exe" : id == APP_SABNZBD ? L"SABnzbd.exe" : L"pulsarr-service.exe");
-            out->has_tasks = reg_read_string(entries, name, 0, L"Inno Setup: Selected Tasks", out->selected_tasks, COUNTOF(out->selected_tasks));
+            reg_read_string(entries, name, 0, L"DisplayName", display, COUNTOF(display));
+            if (!(str_istarts(display, L"Plex Media Server") && (display[17] == 0 || display[17] == L' '))) continue;
+            int found = read_installation_entry(hives[h], views[v], entries, name, id, out, err);
             RegCloseKey(entries);
-            return 1;
+            return found;
         }
         RegCloseKey(entries);
     }
@@ -734,32 +746,47 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
         return err_set(err, ERR_PROVIDER, L"The application runs under another Windows account. Run this updater in that account or use the application's Windows service.");
 
     /* Preserve command-line configuration such as SABnzbd's custom data-file argument.
-       The only variable in this script is a process ID obtained from Windows. */
-    str_fmt(script, COUNTOF(script), L"$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%lu'; if($p){ $p.CommandLine | ConvertTo-Json -Compress }", ids[0]);
-    folder_system(system, COUNTOF(system));
-    path_join(powershell, COUNTOF(powershell), system, L"WindowsPowerShell\\v1.0\\powershell.exe");
-    const wchar_t *shell_arguments[] = { L"-NoLogo", L"-NoProfile", L"-NonInteractive", L"-Command", script };
-    ProcResult result;
-    ProcStatus status = proc_run(powershell, shell_arguments, COUNTOF(shell_arguments), 20000, true, true, &result);
-    if (status == PROC_TIMED_OUT) return err_set(err, ERR_PROVIDER, L"A required Windows operation timed out.");
-    if (status != PROC_OK) return err_set(err, ERR_OTHER, L"Windows could not start the required process.");
-
+       Read directly from Windows first; fall back to PowerShell only if that call is unavailable. */
     const wchar_t *preserve_failed = L"The running application's launch options could not be preserved. Close it before updating.";
-    bool ok = false;
+    wchar_t *native_line = NULL;
     wchar_t *output = NULL;
     JsonDoc *doc = NULL;
-    if (result.exit_code == 0)
+    const wchar_t *line = L"";
+    bool ok = false;
+    bool parsed_ok = true;
+
+    if (proc_command_line(ids[0], &native_line))
+        line = native_line;
+    else
     {
-        /* PowerShell writes redirected output in the console's code page. */
-        int needed = MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, NULL, 0);
-        output = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
-        MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, output, needed);
-        str_trim(output);
-        doc = json_parse(output);
-        if (!doc && output[0]) err_set(err, ERR_OTHER, L"The launch options were not understood.");
+        /* The only variable in this script is a process ID obtained from Windows. */
+        str_fmt(script, COUNTOF(script), L"$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%lu'; if($p){ $p.CommandLine | ConvertTo-Json -Compress }", ids[0]);
+        folder_system(system, COUNTOF(system));
+        path_join(powershell, COUNTOF(powershell), system, L"WindowsPowerShell\\v1.0\\powershell.exe");
+        const wchar_t *shell_arguments[] = { L"-NoLogo", L"-NoProfile", L"-NonInteractive", L"-Command", script };
+        ProcResult result;
+        ProcStatus status = proc_run(powershell, shell_arguments, COUNTOF(shell_arguments), 20000, true, true, &result);
+        if (status == PROC_TIMED_OUT) { free(result.output); return err_set(err, ERR_PROVIDER, L"A required Windows operation timed out."); }
+        if (status != PROC_OK) { free(result.output); return err_set(err, ERR_OTHER, L"Windows could not start the required process."); }
+        if (result.exit_code == 0)
+        {
+            /* PowerShell writes redirected output in the console's code page. */
+            int needed = MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, NULL, 0);
+            output = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
+            MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, output, needed);
+            str_trim(output);
+            doc = json_parse(output);
+            if (!doc && output[0])
+            {
+                err_set(err, ERR_OTHER, L"The launch options were not understood.");
+                parsed_ok = false;
+            }
+        }
+        free(result.output);
+        if (doc && doc->root->kind == JSON_STRING) line = doc->root->text;
     }
-    const wchar_t *line = doc && doc->root->kind == JSON_STRING ? doc->root->text : L"";
-    if (doc || !output || !output[0])
+
+    if (parsed_ok)
     {
         if (str_blank(line)) err_set(err, ERR_PROVIDER, L"%s", preserve_failed);
         else
@@ -788,7 +815,7 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
     }
     json_free(doc);
     free(output);
-    free(result.output);
+    free(native_line);
     return ok;
 }
 
@@ -919,8 +946,7 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
             err_set(err, ERR_PROVIDER, L"The application's Windows service could not be stopped for the update (error %lu). Nothing was installed.", stop_error);
             goto done;
         }
-        for (int attempt = 0; attempt < 60 && service_state(service_name) != SERVICE_STOPPED; attempt++) Sleep(1000);
-        if (service_state(service_name) != SERVICE_STOPPED)
+        if (!service_wait_state(service_name, SERVICE_STOPPED, 60000, 250))
         {
             err_set(err, ERR_PROVIDER, L"The application's Windows service did not finish stopping within a minute. Nothing was installed.");
             goto done;
@@ -995,8 +1021,7 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
     }
     if (service_was_running)
     {
-        for (int attempt = 0; attempt < 20 && !service_running(service_name); attempt++) Sleep(1500);
-        if (!service_running(service_name))
+        if (!service_wait_state(service_name, SERVICE_RUNNING, 30000, 500))
             FINISH(STATE_ERROR, after->version, L"The new version installed, but the Windows service has not recovered.");
     }
     else if (running)
@@ -1056,21 +1081,21 @@ bool count_plex_sessions(const JsonValue *root, int *count)
 
 static bool check_plex_usage(Providers *providers, UsageResult *out, Err *err)
 {
-    wchar_t address[256], token[512], headers[640] = L"Accept: application/json\r\n", line[560];
+    wchar_t address[256], token[512] = L"", headers[640] = L"Accept: application/json\r\n", line[560] = L"";
     HttpRequest request = { 0 };
-    HttpResponse response;
+    HttpResponse response = { 0 };
+    bool ok = false;
     str_fmt(address, COUNTOF(address), L"%sstatus/sessions", providers->plex_address);
     /* Plex keeps its server token in the registry of the Windows account it runs under. */
     if (reg_read_string(HKEY_CURRENT_USER, L"Software\\Plex, Inc.\\Plex Media Server", 0, L"PlexOnlineToken", token, COUNTOF(token)) && token[0])
     {
-        if (!header_line(line, COUNTOF(line), L"X-Plex-Token", token, err)) return false;
+        if (!header_line(line, COUNTOF(line), L"X-Plex-Token", token, err)) goto done;
         str_cat(headers, COUNTOF(headers), line);
     }
     request.url = address;
     request.headers = headers;
     request.timeout_ms = 30000;
-    if (!send_request(providers, &request, &response, err)) return false;
-    bool ok;
+    if (!send_request(providers, &request, &response, err)) goto done;
     int streams = 0;
     if (response.status == 401 || response.status == 403)
         ok = err_set(err, ERR_PROVIDER, L"Plex did not allow the check. Make sure Plex Media Server is signed in on this PC under the same Windows account.");
@@ -1083,30 +1108,48 @@ static bool check_plex_usage(Providers *providers, UsageResult *out, Err *err)
         json_free(body);
     }
     http_response_free(&response);
-    if (!ok) return false;
-    if (streams == 1) usage_set(out, USAGE_IN_USE, L"Plex is streaming 1 item.");
-    else if (streams > 0) usage_set(out, USAGE_IN_USE, L"Plex is streaming %d items.", streams);
-    else usage_set(out, USAGE_IDLE, L"Plex has no active streams.");
-    return true;
+    if (ok)
+    {
+        if (streams == 1) usage_set(out, USAGE_IN_USE, L"Plex is streaming 1 item.");
+        else if (streams > 0) usage_set(out, USAGE_IN_USE, L"Plex is streaming %d items.", streams);
+        else usage_set(out, USAGE_IDLE, L"Plex has no active streams.");
+    }
+
+done:
+    SecureZeroMemory(token, sizeof(token));
+    SecureZeroMemory(line, sizeof(line));
+    SecureZeroMemory(headers, sizeof(headers));
+    return ok;
 }
 
 void read_sabnzbd_config(const wchar_t *ini, SabnzbdConfig *out)
 {
-    /* sabnzbd.ini is a ConfigObj file. Read the top-level [misc] section only. */
+    /* sabnzbd.ini is a ConfigObj file. Read the top-level [misc] section only, scanning in place. */
     static const wchar_t *const names[] = { L"host", L"enable_https", L"https_port", L"port", L"url_base", L"api_key" };
     wchar_t values[6][KEYN];
-    wchar_t *text = xwcsdup(ini), *context = NULL;
+    wchar_t line[KEYN + 128];
     bool in_misc = false;
     memset(values, 0, sizeof(values));
-    for (wchar_t *line = wcstok_s(text, L"\n", &context); line; line = wcstok_s(NULL, L"\n", &context))
+    for (const wchar_t *p = ini; *p;)
     {
-        str_trim(line);
-        if (*line == L'[')
+        const wchar_t *eol = wcschr(p, L'\n');
+        const wchar_t *end = eol ? eol : p + wcslen(p);
+        const wchar_t *start = p;
+        p = eol ? eol + 1 : end;
+        while (start < end && iswspace(*start)) start++;
+        while (end > start && iswspace(end[-1])) end--;
+        if (start == end || *start == L'#') continue;
+        if (*start == L'[')
         {
-            in_misc = str_ieq(line, L"[misc]");
+            size_t len = (size_t)(end - start);
+            in_misc = len == 6 && CompareStringOrdinal(start, 6, L"[misc]", 6, TRUE) == CSTR_EQUAL;
             continue;
         }
-        if (!in_misc || !*line || *line == L'#') continue;
+        if (!in_misc) continue;
+        size_t len = (size_t)(end - start);
+        if (len >= COUNTOF(line)) len = COUNTOF(line) - 1;
+        memcpy(line, start, len * sizeof(wchar_t));
+        line[len] = 0;
         wchar_t *equals = wcschr(line, L'=');
         if (!equals || equals == line) continue;
         *equals = 0;
@@ -1114,9 +1157,9 @@ void read_sabnzbd_config(const wchar_t *ini, SabnzbdConfig *out)
         str_trim(equals + 1);
         str_trim_chars(equals + 1, L"\"");
         for (size_t i = 0; i < COUNTOF(names); i++)
-            if (str_ieq(line, names[i])) str_copy(values[i], KEYN, equals + 1);
+            if (str_ieq(line, names[i])) { str_copy(values[i], KEYN, equals + 1); break; }
     }
-    free(text);
+    SecureZeroMemory(line, sizeof(line));
 
     memset(out, 0, sizeof(*out));
     str_copy(out->host, COUNTOF(out->host), values[0][0] ? values[0] : L"127.0.0.1");
@@ -1304,14 +1347,20 @@ done:
 void read_pulsarr_address(const wchar_t *data_directory, int *port, wchar_t *base_path, size_t cap)
 {
     /* listenPort is what the server binds to; port is the public port and the usual fallback. */
-    static const wchar_t *const keys[] = { L"listenPort", L"port" };
-    wchar_t value[256];
-    *port = 3003;
-    for (size_t i = 0; i < COUNTOF(keys); i++)
+    wchar_t listen_port[64] = L"", public_port[64] = L"", base[256] = L"";
+    EnvLookup env[3] =
     {
-        if (!pulsarr_env_value(data_directory, keys[i], value, COUNTOF(value), NULL) || !value[0]) continue;
+        { L"listenPort", listen_port, COUNTOF(listen_port), false },
+        { L"port", public_port, COUNTOF(public_port), false },
+        { L"basePath", base, COUNTOF(base), false }
+    };
+    pulsarr_env_values(data_directory, env, COUNTOF(env), NULL);
+    *port = 3003;
+    for (int i = 0; i < 2; i++)
+    {
+        if (!env[i].found || !env[i].value[0]) continue;
         int parsed = 0;
-        const wchar_t *p = value;
+        const wchar_t *p = env[i].value;
         for (; is_digit(*p) && parsed < 65536; p++) parsed = parsed * 10 + (*p - L'0');
         if (!*p && parsed > 0 && parsed < 65536)
         {
@@ -1320,19 +1369,19 @@ void read_pulsarr_address(const wchar_t *data_directory, int *port, wchar_t *bas
         }
     }
     base_path[0] = 0;
-    if (pulsarr_env_value(data_directory, L"basePath", value, COUNTOF(value), NULL) && value[0])
+    if (env[2].found && base[0])
     {
-        str_trim_chars(value, L"/");
-        str_fmt(base_path, cap, L"/%s", value);
+        str_trim_chars(base, L"/");
+        str_fmt(base_path, cap, L"/%s", base);
     }
 }
 
 static bool check_pulsarr_usage(Providers *providers, const ProgramSettings *settings, UsageResult *out, Err *err)
 {
-    wchar_t directory[PATHN], base[256], address[URLN], key[KEYN], headers[KEYN + 32];
+    wchar_t directory[PATHN], base[256], address[URLN], key[KEYN], headers[KEYN + 32] = L"";
     int port;
     HttpRequest request = { 0 };
-    HttpResponse response;
+    HttpResponse response = { 0 };
     if (providers->pulsarr_data_override) str_copy(directory, COUNTOF(directory), providers->pulsarr_data_override);
     else pulsarr_data_directory(directory, COUNTOF(directory));
     read_pulsarr_address(directory, &port, base, COUNTOF(base));
@@ -1343,12 +1392,13 @@ static bool check_pulsarr_usage(Providers *providers, const ProgramSettings *set
     str_trim(key);
     request.url = address;
     request.timeout_ms = 30000;
+    bool built = true;
     if (key[0])
     {
-        if (!header_line(headers, COUNTOF(headers), L"X-API-Key", key, err)) return false;
+        built = header_line(headers, COUNTOF(headers), L"X-API-Key", key, err);
         request.headers = headers;
     }
-    bool sent = send_request(providers, &request, &response, err);
+    bool sent = built && send_request(providers, &request, &response, err);
     SecureZeroMemory(key, sizeof(key));
     SecureZeroMemory(headers, sizeof(headers));
     if (!sent) return false;

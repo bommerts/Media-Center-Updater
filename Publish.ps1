@@ -20,6 +20,13 @@ try {
     if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue)) { throw 'CMake was not found. Install it from https://cmake.org/download/ or with the Visual Studio installer.' }
 
     $buildDir = if ($Dev) { 'build\dev' } else { 'build\release' }
+    $cache = Join-Path $buildDir 'CMakeCache.txt'
+    if (Test-Path $cache) {
+        $compiler = Select-String -Path $cache -Pattern '^CMAKE_C_COMPILER:FILEPATH=(.+)$' | Select-Object -First 1
+        if ($compiler -and -not (Test-Path $compiler.Matches[0].Groups[1].Value)) {
+            Remove-Item -Recurse -Force $buildDir
+        }
+    }
     $generator = if (Get-Command ninja.exe -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
     $devOption = if ($Dev) { 'ON' } else { 'OFF' }
     cmake -S . -B $buildDir -G $generator -DCMAKE_BUILD_TYPE=Release "-DMCU_DEV=$devOption" | Out-Null

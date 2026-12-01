@@ -32,6 +32,8 @@ const Theme *ui_theme(void);
 bool ui_system_uses_dark(void);
 HFONT ui_font(FontId id);
 int ui_line_height(FontId id);
+HBRUSH ui_surface_brush(Surface surface);
+HBRUSH ui_stroke_brush(void);
 
 HWND ui_label(HWND parent, const wchar_t *text, FontId font, TextRole role, Surface surface);
 HWND ui_button(HWND parent, int id, const wchar_t *text, ButtonKind kind, Surface surface);
@@ -41,7 +43,7 @@ HWND ui_spinner(HWND parent, Surface surface);
 void ui_spinner_set(HWND spinner, bool active);
 void ui_set_surface(HWND control, Surface surface);
 void ui_set_selected(HWND tab, bool selected);
-void ui_set_text(HWND control, const wchar_t *text);   /* does nothing when the text is unchanged */
+bool ui_set_text(HWND control, const wchar_t *text);   /* returns true only when the text changed */
 void ui_add_tooltip(HWND control, const wchar_t *text);
 /* Re-applies fonts and theme to a window's controls after the display scale or colour mode changes. */
 void ui_refresh_controls(HWND root);

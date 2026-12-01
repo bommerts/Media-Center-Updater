@@ -179,9 +179,18 @@ static HINTERNET session_for(bool direct)
     HINTERNET *slot = direct ? &direct_session : &proxy_session;
     /* Addresses on this PC never go through a proxy. Everything else follows the Windows proxy settings. */
     if (!*slot)
+    {
         *slot = WinHttpOpen(L"MediaCenterUpdater/1.0",
             direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+        if (*slot)
+        {
+            DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            WinHttpSetOption(*slot, WINHTTP_OPTION_DECOMPRESSION, &decompress, sizeof(decompress));
+        }
+#endif
+    }
     HINTERNET session = *slot;
     ReleaseSRWLockExclusive(&lock);
     return session;
@@ -202,20 +211,29 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
     (void)context;
     memset(response, 0, sizeof(*response));
     Url *url = xalloc(sizeof(Url));
-    wchar_t *object = xalloc(sizeof(wchar_t) * URLN * 2);
-    char *buffer = xalloc(65536);
+    wchar_t *object = NULL;
+    char *buffer = xmalloc(65536);
     HINTERNET connection = NULL, handle = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
     HttpStatus result = HTTP_E_NETWORK;
     ULONGLONG started = GetTickCount64();
     DWORD timeout = request->timeout_ms ? request->timeout_ms : 30000;
 
+    if (request->deadline)
+    {
+        if (started >= request->deadline) { result = HTTP_E_TIMEOUT; goto done; }
+        ULONGLONG remaining = request->deadline - started;
+        if (remaining < timeout) timeout = (DWORD)remaining;
+    }
+
     if (!url_parse(request->url, url) || !url_is_http(url) || url->userinfo[0]) goto done;
     HINTERNET session = session_for(url_is_loopback(url));
     if (!session) goto done;
     connection = WinHttpConnect(session, url->host, (INTERNET_PORT)url->port, 0);
     if (!connection) { result = map_error(GetLastError()); goto done; }
-    str_fmt(object, URLN * 2, L"%s%s", url->path, url->query);
+    size_t object_cap = wcslen(url->path) + wcslen(url->query) + 1;
+    object = xmalloc(sizeof(wchar_t) * object_cap);
+    str_fmt(object, object_cap, L"%s%s", url->path, url->query);
     handle = WinHttpOpenRequest(connection, request->method ? request->method : L"GET", object, NULL,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, wcscmp(url->scheme, L"https") == 0 ? WINHTTP_FLAG_SECURE : 0);
     if (!handle) { result = map_error(GetLastError()); goto done; }
@@ -247,11 +265,13 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
     uint64_t limit = request->max_bytes ? request->max_bytes : (save ? UINT64_MAX : 32u * 1024 * 1024);
     wchar_t length_text[32];
     size = sizeof(length_text);
-    if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, length_text, &size,
-            WINHTTP_NO_HEADER_INDEX) && _wcstoui64(length_text, NULL, 10) > limit)
+    uint64_t content_length = 0;
+    bool has_length = WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, length_text, &size,
+        WINHTTP_NO_HEADER_INDEX) != 0;
+    if (has_length)
     {
-        result = HTTP_E_TOO_LARGE;
-        goto done;
+        content_length = _wcstoui64(length_text, NULL, 10);
+        if (content_length > limit) { result = HTTP_E_TOO_LARGE; goto done; }
     }
     if (save)
     {
@@ -261,6 +281,11 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
     }
 
     size_t capacity = 0;
+    if (!save && has_length && content_length > 0 && content_length <= 8u * 1024 * 1024)
+    {
+        capacity = (size_t)content_length + 1;
+        response->body = xmalloc(capacity);
+    }
     uint64_t total = 0;
     for (;;)
     {
@@ -294,14 +319,18 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
     }
     if (!save)
     {
-        if (!response->body) response->body = xalloc(1);
+        if (!response->body) response->body = xmalloc(1);
         response->body[response->body_length] = 0;
     }
     response->saved_bytes = save ? total : 0;
     result = HTTP_OK;
 
 done:
-    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file);
+        if (result != HTTP_OK && request->save_path) DeleteFileW(request->save_path);
+    }
     if (handle) WinHttpCloseHandle(handle);
     if (connection) WinHttpCloseHandle(connection);
     if (result != HTTP_OK) http_response_free(response);

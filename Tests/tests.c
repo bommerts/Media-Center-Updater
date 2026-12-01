@@ -483,6 +483,43 @@ static void test_settings(void)
         wcscmp(read_back[1].message, L"A \"quoted\" message \x2192 with\nnew line") == 0 && wcscmp(read_back[1].application, L"Updater") == 0,
         L"Recent activity is read back newest first");
 
+    /* Tail-reading a log larger than the 128 KB window keeps the newest entries and breaks ties latest-written first. */
+    SettingsStore big_log;
+    make_store(&big_log, L"big-activity");
+    sub_path(path, COUNTOF(path), big_log.data_directory, L"activity.jsonl");
+    StrBuf log_buf;
+    sb_init(&log_buf);
+    wchar_t pad[700];
+    wmemset(pad, L'x', 650);
+    pad[650] = 0;
+    for (int i = 0; i < 250; i++)
+        sb_appendf(&log_buf, L"{\"Time\":\"2026-11-01T00:00:%02d.0000000+00:00\",\"Application\":\"App\",\"Message\":\"row-%03d-%s\",\"IsError\":false}\r\n",
+            i % 60, i, pad);
+    /* Two final entries with identical timestamps; the later-written one must appear first. */
+    sb_append(&log_buf, L"{\"Time\":\"2026-11-02T12:00:00.0000000+00:00\",\"Application\":\"App\",\"Message\":\"tie-first\",\"IsError\":false}\r\n");
+    sb_append(&log_buf, L"{\"Time\":\"2026-11-02T12:00:00.0000000+00:00\",\"Application\":\"App\",\"Message\":\"tie-second\",\"IsError\":false}\r\n");
+    size_t log_bytes = 0;
+    char *log_utf8 = wide_to_utf8(log_buf.p, &log_bytes);
+    check(log_bytes > 150000 && file_write_all(path, log_utf8, log_bytes), L"Large activity log is written for tail-read test");
+    free(log_utf8);
+    sb_free(&log_buf);
+    entries = store_read_recent_activity(&big_log, read_back, 4);
+    check(entries == 4 && wcscmp(read_back[0].message, L"tie-second") == 0 && wcscmp(read_back[1].message, L"tie-first") == 0,
+        L"Tail-reading a large activity log returns the newest entries in stable order");
+    store_destroy(&big_log);
+
+    /* Embedded NUL bytes in JSON must be rejected. */
+    static const char with_nul[] = "{\"a\":1}\0{\"b\":2}";
+    JsonDoc *bad_json = json_parse_utf8(with_nul, sizeof(with_nul) - 1);
+    check(!bad_json, L"JSON with embedded NUL bytes is rejected");
+    json_free(bad_json);
+
+    /* Direct process command-line query works for the current process without spawning PowerShell. */
+    wchar_t *self_cmd = NULL;
+    bool got_cmd = proc_command_line(GetCurrentProcessId(), &self_cmd);
+    check(got_cmd && self_cmd && !str_blank(self_cmd), L"Native process command-line lookup reads the current process");
+    free(self_cmd);
+
     store_destroy(&store);
     store_destroy(&upgrade);
     free(defaults);

@@ -13,5 +13,7 @@ bool main_window_create(HINSTANCE instance, AppSettings *settings, SettingsStore
 void main_window_show(void);
 /* Gives the window first refusal on a message, for keyboard navigation. Returns true when it was handled. */
 bool main_window_handle_message(MSG *message);
+/* Releases shared GDI/GDI+ UI resources after the message loop ends. */
+void main_window_shutdown(void);
 
 #endif

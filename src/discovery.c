@@ -92,14 +92,15 @@ void discover_api_key(ApplicationId id, const wchar_t *server_url, const wchar_t
     {
         /* File and XML problems are reported without detail: the text may hold configuration values or private paths. */
         XmlDoc *doc = read == FR_OK ? xml_parse(data, length) : NULL;
-        wchar_t *key = xalloc(sizeof(wchar_t) * (MAXIMUM_CONFIG_LENGTH + 1));
+        /* Only need enough room to tell whether the key exceeds the 1024-character limit. */
+        wchar_t key[1032] = L"";
         if (!doc)
             missing(out, L"Could not read %s's settings on this PC. Try retrieving its key again, or copy it from Settings > General > Security.", name);
         else if (!endpoint_matches(id, address, doc->root))
             missing(out, L"The %s address does not match the copy installed on this PC. Check its address or enter its key yourself.", name);
         else
         {
-            child_text(doc->root, L"ApiKey", key, MAXIMUM_CONFIG_LENGTH + 1);
+            child_text(doc->root, L"ApiKey", key, COUNTOF(key));
             if (!key[0])
                 missing(out, L"%s's settings were found, but they do not contain an API key. Start %s and try again, or copy its key from Settings > General > Security.", name, name);
             else if (wcslen(key) > 1024 || str_has_control(key))
@@ -111,7 +112,7 @@ void discover_api_key(ApplicationId id, const wchar_t *server_url, const wchar_t
                 str_fmt(out->message, COUNTOF(out->message), L"%s's API key was found in its settings on this PC.", name);
             }
         }
-        free(key);
+        SecureZeroMemory(key, sizeof(key));
         xml_free(doc);
     }
     free(data);
@@ -127,14 +128,18 @@ void pulsarr_data_directory(wchar_t *dst, size_t cap)
     path_join(dst, cap, root, L"Pulsarr");
 }
 
-bool pulsarr_env_value(const wchar_t *data_directory, const wchar_t *key, wchar_t *value, size_t cap, bool *failed)
+bool pulsarr_env_values(const wchar_t *data_directory, EnvLookup *items, size_t count, bool *failed)
 {
     wchar_t path[PATHN];
     char *data;
     size_t length;
-    bool found = false;
+    bool any = false;
     if (failed) *failed = false;
-    if (cap) value[0] = 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        items[i].found = false;
+        if (items[i].cap) items[i].value[0] = 0;
+    }
     path_join(path, COUNTOF(path), data_directory, L".env");
     FileRead read = file_read_all(path, 4 * 1024 * 1024, &data, &length);
     if (read != FR_OK)
@@ -153,14 +158,25 @@ bool pulsarr_env_value(const wchar_t *data_directory, const wchar_t *key, wchar_
         if (!equals || equals == line) continue;
         *equals = 0;
         str_trim(line);
-        if (!str_ieq(line, key)) continue;
-        str_trim(equals + 1);
-        str_trim_chars(equals + 1, L"\"'");
-        str_copy(value, cap, equals + 1);
-        found = true;       /* a later line with the same key replaces an earlier one */
+        for (size_t i = 0; i < count; i++)
+        {
+            if (!str_ieq(line, items[i].key)) continue;
+            str_trim(equals + 1);
+            str_trim_chars(equals + 1, L"\"'");
+            str_copy(items[i].value, items[i].cap, equals + 1);
+            items[i].found = true;       /* a later line with the same key replaces an earlier one */
+            any = true;
+            break;
+        }
     }
     free(text);
-    return found;
+    return any;
+}
+
+bool pulsarr_env_value(const wchar_t *data_directory, const wchar_t *key, wchar_t *value, size_t cap, bool *failed)
+{
+    EnvLookup item = { key, value, cap, false };
+    return pulsarr_env_values(data_directory, &item, 1, failed);
 }
 
 bool pulsarr_requires_api_key(const wchar_t *data_directory)
@@ -219,9 +235,11 @@ static int read_active_api_key(const wchar_t *database_path, wchar_t *key, size_
                     else
                     {
                         wchar_t *wide = utf8_to_wide((const char *)text, column_bytes(statement, 0));
+                        size_t wide_len = wcslen(wide);
                         str_copy(key, cap, wide);
                         /* A key too long for the buffer is reported as unreadable by the caller. */
-                        if (wcslen(wide) >= cap && cap > 1) wmemset(key, L'x', cap - 1);
+                        if (wide_len >= cap && cap > 1) wmemset(key, L'x', cap - 1);
+                        SecureZeroMemory(wide, wide_len * sizeof(wchar_t));
                         free(wide);
                         result = 1;
                     }
@@ -238,7 +256,7 @@ static int read_active_api_key(const wchar_t *database_path, wchar_t *key, size_
 
 void discover_pulsarr_api_key(const wchar_t *data_directory, KeyDiscovery *out)
 {
-    wchar_t directory[PATHN], value[PATHN], database[PATHN], folder[PATHN];
+    wchar_t directory[PATHN], database[PATHN], folder[PATHN];
     bool failed;
     memset(out, 0, sizeof(*out));
     if (data_directory) str_copy(directory, COUNTOF(directory), data_directory);
@@ -249,13 +267,16 @@ void discover_pulsarr_api_key(const wchar_t *data_directory, KeyDiscovery *out)
         missing(out, L"Pulsarr's data folder was not found on this PC. Start Pulsarr and try again, or paste a key from Utilities \x2192 API Keys.");
         return;
     }
-    if (pulsarr_env_value(directory, L"dbType", value, COUNTOF(value), &failed) && str_ieq(value, L"postgres"))
+    wchar_t db_type[64] = L"", db_path[PATHN] = L"";
+    EnvLookup env[2] = { { L"dbType", db_type, COUNTOF(db_type), false }, { L"dbPath", db_path, COUNTOF(db_path), false } };
+    pulsarr_env_values(directory, env, COUNTOF(env), &failed);
+    if (env[0].found && str_ieq(db_type, L"postgres"))
     {
         missing(out, L"Pulsarr keeps its settings in PostgreSQL, so its key cannot be read automatically. Paste a key from Pulsarr's Utilities \x2192 API Keys.");
         return;
     }
-    if (!failed && pulsarr_env_value(directory, L"dbPath", value, COUNTOF(value), &failed) && path_is_absolute(value))
-        str_copy(database, COUNTOF(database), value);
+    if (!failed && env[1].found && path_is_absolute(db_path))
+        str_copy(database, COUNTOF(database), db_path);
     else
     {
         path_join(folder, COUNTOF(folder), directory, L"db");

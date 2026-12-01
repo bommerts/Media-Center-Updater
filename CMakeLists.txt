@@ -17,7 +17,7 @@ endif()
 # lock apart from an installed copy. See README.md.
 option(MCU_DEV "Build a development copy that runs without administrator rights" OFF)
 
-add_compile_options(/W4 /utf-8 /wd4100 /wd4204 /wd4221)
+add_compile_options(/W4 /utf-8 /Gw /Gy /wd4100 /wd4204 /wd4221)
 add_compile_definitions(UNICODE _UNICODE)
 if(MCU_DEV)
     add_compile_definitions(MCU_DEV)
@@ -47,7 +47,7 @@ add_executable(MediaCenterUpdater WIN32
 target_include_directories(MediaCenterUpdater PRIVATE src ${CMAKE_SOURCE_DIR})
 target_link_libraries(MediaCenterUpdater PRIVATE core comctl32 uxtheme dwmapi gdiplus gdi32)
 # The manifest is compiled in from src/app.rc, so the linker must not add its own.
-target_link_options(MediaCenterUpdater PRIVATE /MANIFEST:NO)
+target_link_options(MediaCenterUpdater PRIVATE /MANIFEST:NO $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
 
 add_executable(tests Tests/tests.c)
 target_link_libraries(tests PRIVATE core)

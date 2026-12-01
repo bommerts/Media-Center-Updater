@@ -12,6 +12,9 @@ typedef struct PulsarrSetup { bool supported; wchar_t message[MSGN]; } PulsarrSe
 void discover_api_key(ApplicationId id, const wchar_t *server_url, const wchar_t *data_root, KeyDiscovery *out);
 
 void pulsarr_data_directory(wchar_t *dst, size_t cap);
+typedef struct EnvLookup { const wchar_t *key; wchar_t *value; size_t cap; bool found; } EnvLookup;
+/* Reads multiple values from Pulsarr's .env file in a single pass. `failed` reports an unreadable file. */
+bool pulsarr_env_values(const wchar_t *data_directory, EnvLookup *items, size_t count, bool *failed);
 /* One value from Pulsarr's .env file. Returns false when the key is absent. `failed` reports an unreadable file. */
 bool pulsarr_env_value(const wchar_t *data_directory, const wchar_t *key, wchar_t *value, size_t cap, bool *failed);
 /* True when Pulsarr turns away requests from this PC that have no API key. `data_directory` is NULL except in tests. */

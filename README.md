@@ -2,7 +2,7 @@
 
 <h1 align="center">Media Center Updater</h1>
 
-<p align="center"><strong>Current version: 0.4.3</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
+<p align="center"><strong>Current version: 0.4.4</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
 
 A Windows app that keeps the software on a home media server up to date. It checks for and installs updates for **Plex Media Server**, **SABnzbd**, **Radarr**, **Sonarr**, and **Pulsarr**, either when you click a button or on a schedule.
 
@@ -54,10 +54,10 @@ Prefer to build it yourself? See [Building](#building).
 ### Step 2: First run
 
 1. Open **Media Center Updater** from the Start menu (or let the installer start it) and approve the Windows administrator prompt. The app asks for this every time it starts, because most installers need administrator rights.
-3. Turn off **Monitor** for any of the five programs you don't have installed.
-4. **Radarr and Sonarr:** check their URLs. The defaults are `http://localhost:7878` and `http://localhost:8989`. If you changed the port, added a URL base (such as `/radarr`) or use HTTPS, enter the address you use in your browser on the media server, then click **Save connections**. The app usually finds the API keys by itself. If a key box stays empty, copy the key from that app's **Settings > General > Security**.
-5. **Pulsarr:** read the installation note. If it says your setup needs attention, reinstall Pulsarr with its official Windows installer and select the Windows service option.
-6. Click **Check for updates**. This only checks and installs nothing, so it's a safe way to confirm each program is detected.
+2. Turn off **Monitor** for any of the five programs you don't have installed.
+3. **Radarr and Sonarr:** check their URLs. The defaults are `http://localhost:7878` and `http://localhost:8989`. If you changed the port, added a URL base (such as `/radarr`) or use HTTPS, enter the address you use in your browser on the media server, then click **Save connections**. The app usually finds the API keys by itself. If a key box stays empty, copy the key from that app's **Settings > General > Security**.
+4. **Pulsarr:** read the installation note. If it says your setup needs attention, reinstall Pulsarr with its official Windows installer and select the Windows service option.
+5. Click **Check for updates**. This only checks and installs nothing, so it's a safe way to confirm each program is detected.
 
 ### Step 3: Keep it running
 
@@ -126,7 +126,7 @@ If an installer times out, it's left running and automatic retries for that appl
 
 ## Data
 
-Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. Activity logs rotate at about 2 MB. The newest three installer logs are kept for each app and for the updater's own setup program; older ones, and any installer left behind for more than a day, are removed when the updater starts and after each install. Invalid settings or unreadable encrypted keys turn off the schedule until fixed.
+Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. Activity logs rotate at about 2 MB, and crash logs rotate at 512 KB. The newest three installer logs are kept for each app and for the updater's own setup program; older ones, and any installer left behind for more than a day, are removed when the updater starts and after each install. Invalid settings or unreadable encrypted keys turn off the schedule until fixed.
 
 ## Building
 

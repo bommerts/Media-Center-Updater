@@ -18,6 +18,13 @@ void *xalloc(size_t size)
     return block;
 }
 
+void *xmalloc(size_t size)
+{
+    void *block = malloc(size ? size : 1);
+    if (!block) out_of_memory();
+    return block;
+}
+
 void *xrealloc(void *block, size_t size)
 {
     void *grown = realloc(block, size ? size : 1);
@@ -28,7 +35,7 @@ void *xrealloc(void *block, size_t size)
 wchar_t *xwcsdup(const wchar_t *text)
 {
     size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
-    wchar_t *copy = xalloc(bytes);
+    wchar_t *copy = xmalloc(bytes);
     memcpy(copy, text, bytes);
     return copy;
 }
@@ -41,8 +48,12 @@ void *arena_alloc(Arena *arena, size_t size)
     ArenaBlock *block = arena->head;
     if (!block || block->cap - block->used < size)
     {
-        size_t cap = size > 65536 ? size : 65536;
-        block = xalloc(sizeof(ArenaBlock) + cap);
+        /* Start with a small block so tiny JSON/XML documents do not allocate 64 KB each, then grow up to 64 KB. */
+        size_t next_cap = block ? block->cap * 2 : 4096;
+        if (next_cap > 65536) next_cap = 65536;
+        size_t cap = size > next_cap ? size : next_cap;
+        block = xmalloc(sizeof(ArenaBlock) + cap);
+        block->used = 0;
         block->cap = cap;
         block->next = arena->head;
         arena->head = block;
@@ -125,7 +136,7 @@ bool str_ieq(const wchar_t *a, const wchar_t *b)
 bool str_istarts(const wchar_t *text, const wchar_t *prefix)
 {
     size_t n = wcslen(prefix);
-    return wcslen(text) >= n && CompareStringOrdinal(text, (int)n, prefix, (int)n, TRUE) == CSTR_EQUAL;
+    return wcsnlen(text, n) == n && CompareStringOrdinal(text, (int)n, prefix, (int)n, TRUE) == CSTR_EQUAL;
 }
 
 bool str_iends(const wchar_t *text, const wchar_t *suffix)
@@ -150,8 +161,11 @@ const wchar_t *str_ifind(const wchar_t *text, const wchar_t *needle)
 {
     size_t n = wcslen(needle);
     if (!n) return text;
-    for (; *text; text++)
-        if (CompareStringOrdinal(text, (int)wcsnlen(text, n), needle, (int)n, TRUE) == CSTR_EQUAL) return text;
+    size_t length = wcslen(text);
+    if (length < n) return NULL;
+    const wchar_t *last = text + (length - n);
+    for (const wchar_t *p = text; p <= last; p++)
+        if (CompareStringOrdinal(p, (int)n, needle, (int)n, TRUE) == CSTR_EQUAL) return p;
     return NULL;
 }
 
@@ -159,7 +173,8 @@ void sb_init(StrBuf *sb)
 {
     sb->cap = 256;
     sb->len = 0;
-    sb->p = xalloc(sb->cap * sizeof(wchar_t));
+    sb->p = xmalloc(sb->cap * sizeof(wchar_t));
+    sb->p[0] = 0;
 }
 
 void sb_free(StrBuf *sb)
@@ -169,13 +184,17 @@ void sb_free(StrBuf *sb)
     sb->len = sb->cap = 0;
 }
 
+static void sb_reserve(StrBuf *sb, size_t extra)
+{
+    if (sb->len + extra + 1 <= sb->cap) return;
+    if (!sb->cap) sb->cap = 256;
+    while (sb->len + extra + 1 > sb->cap) sb->cap *= 2;
+    sb->p = xrealloc(sb->p, sb->cap * sizeof(wchar_t));
+}
+
 void sb_append_n(StrBuf *sb, const wchar_t *text, size_t count)
 {
-    if (sb->len + count + 1 > sb->cap)
-    {
-        while (sb->len + count + 1 > sb->cap) sb->cap *= 2;
-        sb->p = xrealloc(sb->p, sb->cap * sizeof(wchar_t));
-    }
+    sb_reserve(sb, count);
     memcpy(sb->p + sb->len, text, count * sizeof(wchar_t));
     sb->len += count;
     sb->p[sb->len] = 0;
@@ -191,19 +210,19 @@ void sb_appendf(StrBuf *sb, const wchar_t *format, ...)
     int needed = _vscwprintf(format, args);
     va_end(args);
     if (needed <= 0) return;
-    wchar_t *text = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
+    sb_reserve(sb, (size_t)needed);
     va_start(args, format);
-    _vsnwprintf_s(text, (size_t)needed + 1, _TRUNCATE, format, args);
+    _vsnwprintf_s(sb->p + sb->len, (size_t)needed + 1, _TRUNCATE, format, args);
     va_end(args);
-    sb_append_n(sb, text, (size_t)needed);
-    free(text);
+    sb->len += (size_t)needed;
+    sb->p[sb->len] = 0;
 }
 
 wchar_t *utf8_to_wide(const char *text, int length)
 {
     if (length < 0) length = (int)strlen(text);
     int needed = length ? MultiByteToWideChar(CP_UTF8, 0, text, length, NULL, 0) : 0;
-    wchar_t *wide = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
+    wchar_t *wide = xmalloc(((size_t)needed + 1) * sizeof(wchar_t));
     if (needed) MultiByteToWideChar(CP_UTF8, 0, text, length, wide, needed);
     wide[needed] = 0;
     return wide;
@@ -213,7 +232,7 @@ char *wide_to_utf8(const wchar_t *text, size_t *length)
 {
     int count = (int)wcslen(text);
     int needed = count ? WideCharToMultiByte(CP_UTF8, 0, text, count, NULL, 0, NULL, NULL) : 0;
-    char *utf8 = xalloc((size_t)needed + 1);
+    char *utf8 = xmalloc((size_t)needed + 1);
     if (needed) WideCharToMultiByte(CP_UTF8, 0, text, count, utf8, needed, NULL, NULL);
     utf8[needed] = 0;
     if (length) *length = (size_t)needed;
@@ -236,7 +255,7 @@ FileRead file_read_all(const wchar_t *path, size_t max_bytes, char **data, size_
     LARGE_INTEGER size;
     if (!GetFileSizeEx(file, &size)) { CloseHandle(file); return FR_ERROR; }
     if ((uint64_t)size.QuadPart > max_bytes) { CloseHandle(file); return FR_TOO_LARGE; }
-    char *buffer = xalloc((size_t)size.QuadPart + 2);
+    char *buffer = xmalloc((size_t)size.QuadPart + 2);
     size_t total = 0;
     while (total < (size_t)size.QuadPart)
     {
@@ -339,7 +358,7 @@ int files_prune(const wchar_t *folder, const wchar_t *pattern, int keep, int min
     } while (FindNextFileW(search, &found));
     FindClose(search);
 
-    if (count > keep) qsort(files, (size_t)count, sizeof(PruneFile), newest_first);
+    if (keep > 0 && count > keep) qsort(files, (size_t)count, sizeof(PruneFile), newest_first);
     int64_t newest_allowed = time_now() - min_age_hours * TICKS_PER_HOUR;
     for (int i = keep < 0 ? 0 : keep; i < count; i++)
     {
@@ -556,7 +575,7 @@ bool dto_parse(const wchar_t *text, DateTimeOffset *out)
     SYSTEMTIME parts = { (WORD)year, (WORD)month, 0, (WORD)day, (WORD)hour, (WORD)minute, (WORD)second, 0 };
     FILETIME check;
     if (!SystemTimeToFileTime(&parts, &check)) return false;
-    int64_t wall = time_from_parts(&parts) + fraction;
+    int64_t wall = (int64_t)(((uint64_t)check.dwHighDateTime << 32) | check.dwLowDateTime) + fraction;
     int offset;
     if (*p == L'Z' || *p == L'z') { offset = 0; p++; }
     else if (*p == L'+' || *p == L'-')

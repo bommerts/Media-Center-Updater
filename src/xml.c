@@ -35,7 +35,7 @@ static bool skip_comment_or_instruction(Parser *parser)
     return false;
 }
 
-/* Decodes one "&...;" reference at the cursor. Only the predefined and numeric forms exist without a DTD. */
+/* Decodes one "&...;" reference at the cursor. When `out` is NULL, validates and skips it without writing. */
 static bool decode_reference(Parser *parser, StrBuf *out)
 {
     static const struct { const wchar_t *name; wchar_t ch; } named[] =
@@ -45,7 +45,7 @@ static bool decode_reference(Parser *parser, StrBuf *out)
         size_t n = wcslen(named[i].name);
         if (wcsncmp(parser->p, named[i].name, n) == 0)
         {
-            sb_append_ch(out, named[i].ch);
+            if (out) sb_append_ch(out, named[i].ch);
             parser->p += n;
             return true;
         }
@@ -65,13 +65,16 @@ static bool decode_reference(Parser *parser, StrBuf *out)
         code = code * (hex ? 16 : 10) + (unsigned)digit;
     }
     if (*p != L';' || !digits || !code || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return false;
-    if (code >= 0x10000)
+    if (out)
     {
-        code -= 0x10000;
-        sb_append_ch(out, (wchar_t)(0xD800 + (code >> 10)));
-        sb_append_ch(out, (wchar_t)(0xDC00 + (code & 0x3FF)));
+        if (code >= 0x10000)
+        {
+            code -= 0x10000;
+            sb_append_ch(out, (wchar_t)(0xD800 + (code >> 10)));
+            sb_append_ch(out, (wchar_t)(0xDC00 + (code & 0x3FF)));
+        }
+        else sb_append_ch(out, (wchar_t)code);
     }
-    else sb_append_ch(out, (wchar_t)code);
     parser->p = p + 1;
     return true;
 }
@@ -106,18 +109,36 @@ static XmlNode *parse_element(Parser *parser)
         skip_space(parser);
         wchar_t quote = *parser->p++;
         if (quote != L'"' && quote != L'\'') return NULL;
-        StrBuf value;
-        sb_init(&value);
-        while (*parser->p && *parser->p != quote)
+        bool keep_xmlns = attribute_length == 5 && wcsncmp(attribute, L"xmlns", 5) == 0;
+        if (keep_xmlns)
         {
-            if (*parser->p == L'<') { sb_free(&value); return NULL; }
-            if (*parser->p == L'&') { if (!decode_reference(parser, &value)) { sb_free(&value); return NULL; } }
-            else sb_append_ch(&value, *parser->p++);
-        }
-        if (*parser->p++ != quote) { sb_free(&value); return NULL; }
-        if (attribute_length == 5 && wcsncmp(attribute, L"xmlns", 5) == 0)
+            StrBuf value;
+            sb_init(&value);
+            while (*parser->p && *parser->p != quote)
+            {
+                if (*parser->p == L'<') { sb_free(&value); return NULL; }
+                if (*parser->p == L'&') { if (!decode_reference(parser, &value)) { sb_free(&value); return NULL; } }
+                else
+                {
+                    const wchar_t *run = parser->p;
+                    while (*parser->p && *parser->p != quote && *parser->p != L'<' && *parser->p != L'&') parser->p++;
+                    sb_append_n(&value, run, (size_t)(parser->p - run));
+                }
+            }
+            if (*parser->p++ != quote) { sb_free(&value); return NULL; }
             node->xmlns = arena_text(parser->arena, value.p, value.len);
-        sb_free(&value);
+            sb_free(&value);
+        }
+        else
+        {
+            while (*parser->p && *parser->p != quote)
+            {
+                if (*parser->p == L'<') return NULL;
+                if (*parser->p == L'&') { if (!decode_reference(parser, NULL)) return NULL; }
+                else parser->p++;
+            }
+            if (*parser->p++ != quote) return NULL;
+        }
     }
 
     if (*parser->p == L'/')
@@ -138,7 +159,13 @@ static XmlNode *parse_element(Parser *parser)
     {
         if (!*parser->p) break;
         if (*parser->p == L'&') { if (!decode_reference(parser, &text)) break; continue; }
-        if (*parser->p != L'<') { sb_append_ch(&text, *parser->p++); continue; }
+        if (*parser->p != L'<')
+        {
+            const wchar_t *run = parser->p;
+            while (*parser->p && *parser->p != L'<' && *parser->p != L'&') parser->p++;
+            sb_append_n(&text, run, (size_t)(parser->p - run));
+            continue;
+        }
         if (wcsncmp(parser->p, L"<![CDATA[", 9) == 0)
         {
             const wchar_t *end = wcsstr(parser->p + 9, L"]]>");
@@ -256,15 +283,18 @@ const XmlNode *xml_child(const XmlNode *node, const wchar_t *name)
 
 void xml_escape(StrBuf *sb, const wchar_t *text)
 {
+    const wchar_t *run = text;
     for (; *text; text++)
     {
-        switch (*text)
-        {
-        case L'<': sb_append(sb, L"&lt;"); break;
-        case L'>': sb_append(sb, L"&gt;"); break;
-        case L'&': sb_append(sb, L"&amp;"); break;
-        case L'"': sb_append(sb, L"&quot;"); break;
-        default: sb_append_ch(sb, *text);
-        }
+        const wchar_t *escaped = NULL;
+        if (*text == L'<') escaped = L"&lt;";
+        else if (*text == L'>') escaped = L"&gt;";
+        else if (*text == L'&') escaped = L"&amp;";
+        else if (*text == L'"') escaped = L"&quot;";
+        else continue;
+        if (text > run) sb_append_n(sb, run, (size_t)(text - run));
+        sb_append(sb, escaped);
+        run = text + 1;
     }
+    if (text > run) sb_append_n(sb, run, (size_t)(text - run));
 }

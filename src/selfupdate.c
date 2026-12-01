@@ -118,7 +118,7 @@ SelfUpdateCheck self_update_check(HttpSendFn send, void *send_context, const wch
 bool self_update_download(HttpSendFn send, void *send_context, const SelfUpdateInfo *info, const wchar_t *data_directory,
     wchar_t *file, size_t file_cap, wchar_t *error, size_t error_cap)
 {
-    wchar_t folder[PATHN], pattern[PATHN], name[VERN + 64], path[PATHN], hash[80];
+    wchar_t folder[PATHN], name[VERN + 64], path[PATHN], hash[80];
     path_join(folder, COUNTOF(folder), data_directory, L"AppUpdates");
     if (!dir_create(folder))
     {
@@ -126,19 +126,7 @@ bool self_update_download(HttpSendFn send, void *send_context, const SelfUpdateI
         return false;
     }
     /* Only keep the setup program for this attempt. */
-    path_join(pattern, COUNTOF(pattern), folder, L"*.exe");
-    WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW(pattern, &found);
-    if (search != INVALID_HANDLE_VALUE)
-    {
-        do
-        {
-            wchar_t old[PATHN];
-            path_join(old, COUNTOF(old), folder, found.cFileName);
-            DeleteFileW(old);
-        } while (FindNextFileW(search, &found));
-        FindClose(search);
-    }
+    files_prune(folder, L"*.exe", 0, 0);
     str_fmt(name, COUNTOF(name), L"MediaCenterUpdater-%s-Setup.exe", info->version);
     path_join(path, COUNTOF(path), folder, name);
 

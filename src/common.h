@@ -28,6 +28,7 @@
 
 /* ---- Memory. Allocation failure ends the process, so callers never see NULL. ---- */
 void *xalloc(size_t size);
+void *xmalloc(size_t size);
 void *xrealloc(void *block, size_t size);
 wchar_t *xwcsdup(const wchar_t *text);
 

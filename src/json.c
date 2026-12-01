@@ -178,9 +178,10 @@ JsonDoc *json_parse(const wchar_t *text)
 JsonDoc *json_parse_utf8(const char *data, size_t length)
 {
     if (!data || length > 0x7FFFFFF0) return NULL;
-    wchar_t *wide = utf8_to_wide(data, (int)length);
     /* An embedded NUL would cut the text short and hide whatever follows it. */
-    JsonDoc *doc = wcslen(wide) == (size_t)MultiByteToWideChar(CP_UTF8, 0, data, (int)length, NULL, 0) ? json_parse(wide) : NULL;
+    if (length && memchr(data, 0, length)) return NULL;
+    wchar_t *wide = utf8_to_wide(data, (int)length);
+    JsonDoc *doc = json_parse(wide);
     free(wide);
     return doc;
 }
@@ -249,26 +250,29 @@ bool json_int(const JsonValue *value, int *out)
 void json_write_string(StrBuf *sb, const wchar_t *text)
 {
     sb_append_ch(sb, L'"');
+    const wchar_t *run = text;
     for (; *text; text++)
     {
-        switch (*text)
+        wchar_t ch = *text;
+        const wchar_t *escaped = NULL;
+        if (ch == L'"') escaped = L"\\\"";
+        else if (ch == L'\\') escaped = L"\\\\";
+        else if (ch == L'\n') escaped = L"\\n";
+        else if (ch == L'\r') escaped = L"\\r";
+        else if (ch == L'\t') escaped = L"\\t";
+        else if (ch >= 0xD800 && ch <= 0xDBFF && text[1] >= 0xDC00 && text[1] <= 0xDFFF)
         {
-        case L'"': sb_append(sb, L"\\\""); break;
-        case L'\\': sb_append(sb, L"\\\\"); break;
-        case L'\n': sb_append(sb, L"\\n"); break;
-        case L'\r': sb_append(sb, L"\\r"); break;
-        case L'\t': sb_append(sb, L"\\t"); break;
-        default:
-            if (*text >= 0xD800 && *text <= 0xDBFF && text[1] >= 0xDC00 && text[1] <= 0xDFFF)
-            {
-                sb_append_n(sb, text, 2);   /* a valid surrogate pair */
-                text++;
-            }
-            /* Escape control characters and lone surrogates so the file is always valid UTF-8. */
-            else if (*text < 0x20 || (*text >= 0xD800 && *text <= 0xDFFF))
-                sb_appendf(sb, L"\\u%04X", (unsigned)*text);
-            else sb_append_ch(sb, *text);
+            text++;     /* a valid surrogate pair stays in the current run */
+            continue;
         }
+        else if (ch >= 0x20 && (ch < 0xD800 || ch > 0xDFFF)) continue;
+
+        if (text > run) sb_append_n(sb, run, (size_t)(text - run));
+        if (escaped) sb_append(sb, escaped);
+        /* Escape control characters and lone surrogates so the file is always valid UTF-8. */
+        else sb_appendf(sb, L"\\u%04X", (unsigned)ch);
+        run = text + 1;
     }
+    if (text > run) sb_append_n(sb, run, (size_t)(text - run));
     sb_append_ch(sb, L'"');
 }
