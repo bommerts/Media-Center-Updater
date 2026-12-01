@@ -728,14 +728,8 @@ bool ui_on_notify(const NMHDR *header, LRESULT *result)
     LONG_PTR data = GetWindowLongPtrW(header->hwndFrom, GWLP_USERDATA);
     if ((data & TAG_MASK) != TAG_BUTTON) return false;
     const NMCUSTOMDRAW *draw = (const NMCUSTOMDRAW *)header;
-    if (draw->dwDrawStage == CDDS_PREERASE)
-    {
-        /* Skip Windows' default erase; CDDS_PREPAINT paints the full surface once. */
-        *result = CDRF_SKIPDEFAULT;
-        return true;
-    }
-    if (draw->dwDrawStage != CDDS_PREPAINT) return false;
-    /* The whole button is drawn here, so Windows draws nothing of its own. */
+    if (draw->dwDrawStage != CDDS_PREERASE && draw->dwDrawStage != CDDS_PREPAINT) return false;
+    /* Returning CDRF_SKIPDEFAULT from CDDS_PREERASE ends button painting here, so draw the whole button now. */
     draw_button(header->hwndFrom, draw->hdc, draw->uItemState, data);
     *result = CDRF_SKIPDEFAULT;
     return true;
