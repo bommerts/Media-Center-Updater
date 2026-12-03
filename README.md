@@ -6,6 +6,8 @@
 
 A Windows app that keeps the software on a home media server up to date. It checks for and installs updates for **Plex Media Server**, **SABnzbd**, **Radarr**, **Sonarr**, and **Pulsarr**, either when you click a button or on a schedule.
 
+![Media Center Updater showing Plex Media Server, SABnzbd, Radarr, Sonarr, and Pulsarr with Monitor and Automatic install switches](docs/screenshot.png)
+
 ## Features
 
 - Checks all supported apps at once, or installs their updates in one click.
