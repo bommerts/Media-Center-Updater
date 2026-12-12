@@ -1,6 +1,7 @@
 #include "settings.h"
 #include "json.h"
 #include "system.h"
+#include "http.h"
 #include <wincrypt.h>
 
 void store_init(SettingsStore *store, const wchar_t *data_directory)
@@ -19,12 +20,25 @@ void store_destroy(SettingsStore *store)
 
 /* ---- API key encryption (Windows data protection, current user) ---- */
 
-static bool protect_key(const wchar_t *plain, StrBuf *out)
+static bool is_arr(ApplicationId id) { return id == APP_RADARR || id == APP_SONARR; }
+
+/* Bind new protected keys to the specific app and address. Legacy dpapi: keys are upgraded on save. */
+static DATA_BLOB key_context(ApplicationId id, const wchar_t *address, wchar_t *context, size_t cap)
 {
+    str_fmt(context, cap, L"%d:%s", (int)id, address);
+    DATA_BLOB entropy = { (DWORD)(wcslen(context) * sizeof(wchar_t)), (BYTE *)context };
+    return entropy;
+}
+
+static bool protect_key(const ProgramSettings *program, StrBuf *out)
+{
+    wchar_t context[URLN + 16];
+    DATA_BLOB entropy = key_context(program->id, program->server_url, context, COUNTOF(context));
+    bool bind = is_arr(program->id);
     size_t length;
-    char *utf8 = wide_to_utf8(plain, &length);
+    char *utf8 = wide_to_utf8(program->api_key, &length);
     DATA_BLOB input = { (DWORD)length, (BYTE *)utf8 }, output = { 0 };
-    bool ok = CryptProtectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output) != 0;
+    bool ok = CryptProtectData(&input, NULL, bind ? &entropy : NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output) != 0;
     if (ok)
     {
         DWORD chars = 0;
@@ -33,7 +47,7 @@ static bool protect_key(const wchar_t *plain, StrBuf *out)
         ok = CryptBinaryToStringW(output.pbData, output.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded, &chars) != 0;
         if (ok)
         {
-            sb_append(out, L"dpapi:");
+            sb_append(out, bind ? L"dpapi2:" : L"dpapi:");
             sb_append(out, encoded);
         }
         free(encoded);
@@ -44,20 +58,24 @@ static bool protect_key(const wchar_t *plain, StrBuf *out)
     return ok;
 }
 
-static bool unprotect_key(const wchar_t *stored, wchar_t *plain, size_t cap)
+static bool unprotect_key(const wchar_t *stored, ProgramSettings *program)
 {
-    if (wcsncmp(stored, L"dpapi:", 6) != 0) return false;
+    bool bound = wcsncmp(stored, L"dpapi2:", 7) == 0;
+    if (!bound && wcsncmp(stored, L"dpapi:", 6) != 0) return false;
+    stored += bound ? 7 : 6;
+    wchar_t context[URLN + 16];
+    DATA_BLOB entropy = key_context(program->id, program->server_url, context, COUNTOF(context));
     DWORD bytes = 0;
-    if (!CryptStringToBinaryW(stored + 6, 0, CRYPT_STRING_BASE64, NULL, &bytes, NULL, NULL) || !bytes) return false;
+    if (!CryptStringToBinaryW(stored, 0, CRYPT_STRING_BASE64, NULL, &bytes, NULL, NULL) || !bytes) return false;
     BYTE *decoded = xalloc(bytes);
-    bool ok = CryptStringToBinaryW(stored + 6, 0, CRYPT_STRING_BASE64, decoded, &bytes, NULL, NULL) != 0;
+    bool ok = CryptStringToBinaryW(stored, 0, CRYPT_STRING_BASE64, decoded, &bytes, NULL, NULL) != 0;
     DATA_BLOB input = { bytes, decoded }, output = { 0 };
-    ok = ok && CryptUnprotectData(&input, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output);
+    ok = ok && CryptUnprotectData(&input, NULL, bound ? &entropy : NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output);
     if (ok)
     {
         wchar_t *wide = utf8_to_wide((const char *)output.pbData, (int)output.cbData);
-        ok = wcslen(wide) < cap;
-        if (ok) str_copy(plain, cap, wide);
+        ok = wcslen(wide) < KEYN;
+        if (ok) str_copy(program->api_key, KEYN, wide);
         SecureZeroMemory(wide, wcslen(wide) * sizeof(wchar_t));
         free(wide);
         SecureZeroMemory(output.pbData, output.cbData);
@@ -158,13 +176,14 @@ static bool parse_settings(const JsonValue *root, AppSettings *settings, bool *k
             memset(&program, 0, sizeof(program));
             program.enabled = program.auto_install = program.wait_while_in_use = true;
             read_int(item, L"Id", &id, &bad);
+            program.id = (ApplicationId)id;
             read_bool(item, L"Enabled", &program.enabled, &bad);
             read_bool(item, L"AutoInstall", &program.auto_install, &bad);
             read_string(item, L"ServerUrl", program.server_url, COUNTOF(program.server_url), &bad);
             const JsonValue *key = json_get(item, L"ApiKey");
             if (key && key->kind == JSON_STRING)
             {
-                if (key->text[0] && !unprotect_key(key->text, program.api_key, COUNTOF(program.api_key)))
+                if (key->text[0] && !unprotect_key(key->text, &program))
                 {
                     program.api_key[0] = 0;
                     *key_failed = true;
@@ -173,7 +192,6 @@ static bool parse_settings(const JsonValue *root, AppSettings *settings, bool *k
             else if (key && key->kind != JSON_NULL) bad = true;
             read_bool(item, L"WaitWhileInUse", &program.wait_while_in_use, &bad);
             if (id < 0 || id >= APP_COUNT || settings_program(settings, (ApplicationId)id)) continue;
-            program.id = (ApplicationId)id;
             settings->programs[settings->program_count++] = program;
         }
         for (int id = 0; id < APP_COUNT; id++)
@@ -218,14 +236,14 @@ void store_load(SettingsStore *store, AppSettings *settings)
         /* Keep the original file for diagnosis; never silently resume an unknown schedule. */
         settings_defaults(settings);
         str_copy(store->load_warning, COUNTOF(store->load_warning),
-            L"Saved settings could not be loaded. The schedule is off. Review and save your settings.");
+            L"Settings could not be loaded. The schedule is off. Review Settings and choose Save connections to back up and replace the original file.");
         return;
     }
     if (key_failed)
     {
         settings->schedule_enabled = false;
         str_copy(store->load_warning, COUNTOF(store->load_warning),
-            L"A saved API key could not be read. Re-enter the key and enable the schedule again.");
+            L"A saved API key could not be read. Review the keys, choose Save connections, then enable the schedule again.");
     }
 }
 
@@ -246,8 +264,25 @@ static void write_time(StrBuf *sb, const wchar_t *name, const DateTimeOffset *va
 
 static const wchar_t *bool_text(bool value) { return value ? L"true" : L"false"; }
 
-bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
+static bool save(SettingsStore *store, const AppSettings *settings, bool reviewed, wchar_t *error, size_t error_cap)
 {
+    bool recovery = store->load_warning[0] != 0;
+    if (recovery && !reviewed)
+    {
+        str_copy(error, error_cap, store->load_warning);
+        return false;
+    }
+    for (int i = 0; i < settings->program_count; i++)
+    {
+        const ProgramSettings *program = &settings->programs[i];
+        if (!is_arr(program->id) || !program->server_url[0]) continue;
+        Url url;
+        if (!url_parse(program->server_url, &url) || !url_is_http(&url) || url.userinfo[0] || url.query[0] || url.fragment[0])
+        {
+            str_fmt(error, error_cap, L"Use an HTTP or HTTPS address for %s without credentials, a query or a fragment.", app_name(program->id));
+            return false;
+        }
+    }
     StrBuf sb;
     bool ok = true;
     sb_init(&sb);
@@ -276,7 +311,7 @@ bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *erro
             i ? L"," : L"", (int)program->id, bool_text(program->enabled), bool_text(program->auto_install));
         json_write_string(&sb, program->server_url);
         sb_append(&sb, L",\n      \"ApiKey\": \"");
-        if (program->api_key[0]) ok = protect_key(program->api_key, &sb);
+        if (program->api_key[0]) ok = protect_key(program, &sb);
         sb_appendf(&sb, L"\",\n      \"WaitWhileInUse\": %s\n    }", bool_text(program->wait_while_in_use));
     }
     sb_append(&sb, L"\n  ]\n}");
@@ -291,9 +326,16 @@ bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *erro
         str_fmt(temporary, COUNTOF(temporary), L"%s.tmp", path);
         EnterCriticalSection(&store->lock);
         bool wrote = file_write_all(temporary, utf8, length);
-        ok = wrote && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
+        if (wrote && recovery)
+        {
+            wchar_t backup[PATHN];
+            path_join(backup, COUNTOF(backup), store->data_directory, L"settings.previous.json");
+            ok = ReplaceFileW(path, temporary, backup, 0, NULL, NULL) != FALSE;
+            if (ok) store->load_warning[0] = 0;
+        }
+        else ok = wrote && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
         DWORD code = GetLastError();
-        if (!wrote) DeleteFileW(temporary);
+        if (!ok) DeleteFileW(temporary);
         LeaveCriticalSection(&store->lock);
         free(utf8);
         if (!ok)
@@ -306,6 +348,16 @@ bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *erro
     SecureZeroMemory(sb.p, sb.len * sizeof(wchar_t));
     sb_free(&sb);
     return ok;
+}
+
+bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
+{
+    return save(store, settings, false, error, error_cap);
+}
+
+bool store_save_reviewed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
+{
+    return save(store, settings, true, error, error_cap);
 }
 
 /* ---- Activity log ---- */

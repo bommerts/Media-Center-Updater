@@ -11,6 +11,7 @@ void providers_init(Providers *providers, HttpSendFn send, void *send_context)
     memset(providers, 0, sizeof(*providers));
     providers->send = send ? send : http_send;
     providers->send_context = send_context;
+    providers->install_lock_name = INSTALL_LOCK;
     str_copy(providers->plex_address, COUNTOF(providers->plex_address), L"http://127.0.0.1:32400/");
 }
 
@@ -725,11 +726,11 @@ static bool is_expected_process_running(const wchar_t *name, const wchar_t *exec
 
 /* Finds the one running copy of an app and how it was started, so it can be started the same way afterwards.
    `arguments` (free with LocalFree) is NULL when the app is not running. */
-static bool get_running_application(const wchar_t *name, const wchar_t *executable, wchar_t ***arguments, int *count, Err *err)
+static bool get_running_application(const wchar_t *name, const wchar_t *executable, wchar_t ***arguments, int *count,
+    HANDLE *restart_token, Err *err)
 {
     DWORD ids[2];
     wchar_t path[PATHN], system[PATHN], powershell[PATHN], script[256];
-    bool known;
     *arguments = NULL;
     *count = 0;
     int matches = proc_find(name, ids, COUNTOF(ids));
@@ -739,11 +740,9 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
     if (!proc_image_path(ids[0], path, COUNTOF(path))) return err_set(err, ERR_OTHER, L"The running application could not be inspected.");
     if (!str_ieq(path, executable))
         return err_set(err, ERR_PROVIDER, L"The running application does not match its Windows installation. Close the separate copy before updating.");
-    bool same = proc_same_user(ids[0], &known);
-    if (!known)
-        return err_set(err, ERR_PROVIDER, L"The running application's Windows account could not be verified. Close it before updating.");
-    if (!same)
-        return err_set(err, ERR_PROVIDER, L"The application runs under another Windows account. Run this updater in that account or use the application's Windows service.");
+    *restart_token = proc_restart_token(ids[0]);
+    if (!*restart_token)
+        return err_set(err, ERR_PROVIDER, L"The app cannot be restarted as a standard user in this Windows session. Close it before updating.");
 
     /* Preserve command-line configuration such as SABnzbd's custom data-file argument.
        Read directly from Windows first; fall back to PowerShell only if that call is unavailable. */
@@ -833,8 +832,40 @@ void providers_prune_downloads(const wchar_t *data_directory)
     }
 }
 
-static bool install_windows(Providers *providers, ApplicationId id, const UpdateResult *update, UpdateResult *out, Err *err)
+static CallStatus provider_check_usage(void *context, const ProgramSettings *settings, ULONGLONG deadline, UsageResult *result);
+
+bool providers_install_ready(Providers *providers, const ProgramSettings *settings, UpdateResult *out)
 {
+    if (!settings->wait_while_in_use) return true;
+    UsageResult usage = { USAGE_UNKNOWN, L"" };
+    if (provider_check_usage(providers, settings, GetTickCount64() + 30000, &usage) != CALL_OK)
+    {
+        usage.state = USAGE_UNKNOWN;
+        str_copy(usage.message, MSGN, L"The final activity check did not finish in time.");
+    }
+    if (usage.state == USAGE_IDLE) return true;
+    out->state = usage.state == USAGE_IN_USE ? STATE_UPDATE_AVAILABLE : STATE_ERROR;
+    str_fmt(out->message, MSGN, L"Update waiting: %s", usage.message);
+    return false;
+}
+
+bool providers_finish_service(const wchar_t *name, bool restore, bool installer_running, bool has_result,
+    UpdateResult *out, const Err *err, bool (*ensure_running)(const wchar_t *))
+{
+    if (!restore || installer_running || ensure_running(name)) return has_result;
+    wchar_t reason[MSGN];
+    str_copy(reason, MSGN, !has_result ? failure_message(err) :
+        out->state == STATE_UPDATED ? L"The new version was verified." : out->message);
+    out->state = STATE_ERROR;
+    str_fmt(out->message, MSGN, L"The %s service could not be restarted. Check Windows Services. %s", name, reason);
+    return true;
+}
+
+static bool install_windows(Providers *providers, const ProgramSettings *settings, const UpdateResult *update,
+    UpdateResult *out, HANDLE lock, Err *err)
+{
+    ApplicationId id = settings->id;
+    HANDLE restart_token = NULL;
     Installation *install = xalloc(sizeof(Installation)), *after = xalloc(sizeof(Installation));
     wchar_t **running = NULL;
     int running_count = 0;
@@ -857,22 +888,6 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
         err_set(err, ERR_PROVIDER, L"The Windows installation was removed before updating.");
         goto done;
     }
-    service_name = id == APP_SABNZBD ? L"SABnzbd" : id == APP_PULSARR ? L"pulsarr" : L"";
-    bool service_was_running = service_name[0] && service_running(service_name);
-    const wchar_t *process_name = id == APP_PLEX ? L"Plex Media Server" : L"SABnzbd";
-    if (id != APP_PULSARR && !service_was_running &&
-        !get_running_application(process_name, install->executable, &running, &running_count, err))
-        goto done;
-    if (service_was_running && id == APP_SABNZBD)
-    {
-        DWORD ids[2];
-        if (proc_find(process_name, ids, COUNTOF(ids)) > 1)
-        {
-            err_set(err, ERR_PROVIDER, L"Multiple SABnzbd instances are running. Automatic installation is disabled to preserve their separate settings.");
-            goto done;
-        }
-    }
-
     app_data_directory(base, COUNTOF(base));
     path_join(folder, COUNTOF(folder), base, L"Downloads");
     if (!dir_create(folder))
@@ -885,6 +900,29 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
     path_join(file, COUNTOF(file), folder, name);
 
     if (!download(providers, id, update->download_url, file, err) || !verify_download(id, file, update->checksum, err)) goto done;
+
+    /* Downloads can take minutes. Capture the current launch options and service state after verification. */
+    service_name = id == APP_SABNZBD ? L"SABnzbd" : id == APP_PULSARR ? L"pulsarr" : L"";
+    DWORD state = service_name[0] ? service_state(service_name) : 0;
+    if ((state && state != SERVICE_RUNNING && state != SERVICE_STOPPED) || (!state && id == APP_PULSARR))
+    {
+        err_set(err, ERR_PROVIDER, L"The service is changing state or cannot be checked. Try again when it is running or stopped.");
+        goto done;
+    }
+    bool service_was_running = state == SERVICE_RUNNING;
+    const wchar_t *process_name = id == APP_PLEX ? L"Plex Media Server" : L"SABnzbd";
+    if (id != APP_PULSARR && !service_was_running &&
+        !get_running_application(process_name, install->executable, &running, &running_count, &restart_token, err))
+        goto done;
+    if (service_was_running && id == APP_SABNZBD)
+    {
+        DWORD ids[2];
+        if (proc_find(process_name, ids, COUNTOF(ids)) > 1)
+        {
+            err_set(err, ERR_PROVIDER, L"Multiple SABnzbd instances are running. Automatic installation is disabled to preserve their separate settings.");
+            goto done;
+        }
+    }
 
     if (id == APP_SABNZBD)
     {
@@ -935,17 +973,18 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
         }
     }
 
+    if (!providers_install_ready(providers, settings, out)) { ok = true; goto done; }
     if (id == APP_PULSARR && service_was_running)
     {
         /* Pulsarr's installer gives up with error 5 when its service is still shutting down,
            so stop the service and wait until Windows reports it stopped before running Setup. */
-        stopped_service = true;
         DWORD stop_error = service_stop(service_name);
         if (stop_error)
         {
             err_set(err, ERR_PROVIDER, L"The application's Windows service could not be stopped for the update (error %lu). Nothing was installed.", stop_error);
             goto done;
         }
+        stopped_service = true;
         if (!service_wait_state(service_name, SERVICE_STOPPED, 60000, 250))
         {
             err_set(err, ERR_PROVIDER, L"The application's Windows service did not finish stopping within a minute. Nothing was installed.");
@@ -976,13 +1015,15 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
             goto done;
         }
     }
-    ProcResult installer;
+    DWORD exit_code = 0;
     installer_running = true;
-    ProcStatus status = proc_run(file, arguments, argument_count, 15 * 60 * 1000, false, false, &installer);
+    ProcStatus status = proc_install(lock, file, arguments, argument_count, NULL, 15 * 60 * 1000, &exit_code);
+    /* SABnzbd's setup stops the service itself. */
+    if (id == APP_SABNZBD && service_was_running && status != PROC_START_FAILED) stopped_service = true;
     if (status == PROC_TIMED_OUT)
     {
         /* The record stays in place across restarts until the new version is verified. */
-        err_set(err, ERR_PROVIDER, L"The installer is still running after fifteen minutes. It was left running; check its status before retrying.");
+        err_set(err, ERR_PROVIDER, L"The installer is still running after fifteen minutes. Other installs will wait for it to finish.");
         goto done;
     }
     installer_running = false;
@@ -993,9 +1034,9 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
         err_set(err, ERR_OTHER, L"Windows could not start the installer.");
         goto done;
     }
-    if (installer.exit_code != 0 && installer.exit_code != 3010)
+    if (exit_code != 0 && exit_code != 3010)
     {
-        err_set(err, ERR_PROVIDER, L"The official installer returned error %lu. Check the application's installation log.", installer.exit_code);
+        err_set(err, ERR_PROVIDER, L"The official installer returned error %lu. Check the application's installation log.", exit_code);
         goto done;
     }
 
@@ -1005,26 +1046,17 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
     if (found && !compare_versions(after->version, update->available_version, &comparison, err)) goto done;
     if (!found || comparison < 0)
         FINISH(STATE_ERROR, NULL, L"The installer finished, but Windows did not report the expected new version. Check the application before retrying.");
-    if (installer.exit_code == 3010)
+    if (exit_code == 3010)
         FINISH(STATE_RESTART_REQUIRED, after->version, L"The new version is installed. Windows reports that a restart is required; no restart was performed.");
 
-    if (service_was_running && !service_running(service_name))
-    {
-        if (service_start(service_name) != 0)
-            FINISH(STATE_ERROR, after->version, L"The update installed, but its previously running Windows service could not be restarted.");
-    }
-    else if (running && !is_expected_process_running(process_name, after->executable))
+    if (running && !is_expected_process_running(process_name, after->executable))
     {
         wchar_t directory[PATHN];
         path_dirname(directory, COUNTOF(directory), after->executable);
-        proc_start(after->executable, (const wchar_t *const *)(running + 1), running_count - 1, directory);
+        if (!proc_restart(restart_token, after->executable, (const wchar_t *const *)(running + 1), running_count - 1, directory))
+            FINISH(STATE_ERROR, after->version, L"Update installed. Windows could not restart the app with standard permissions. Open it manually.");
     }
-    if (service_was_running)
-    {
-        if (!service_wait_state(service_name, SERVICE_RUNNING, 30000, 500))
-            FINISH(STATE_ERROR, after->version, L"The new version installed, but the Windows service has not recovered.");
-    }
-    else if (running)
+    if (running)
     {
         Sleep(3000);
         if (!is_expected_process_running(process_name, after->executable))
@@ -1034,20 +1066,14 @@ static bool install_windows(Providers *providers, ApplicationId id, const Update
 #undef FINISH
 
 done:
-    /* A failed update must not leave a service off that this updater stopped.
-       Skip this while an installer may still be running (timeout), so the two never race. */
-    if (!ok && stopped_service && !installer_running && !service_running(service_name) &&
-        service_start(service_name) != 0 && err->kind != ERR_TIMEOUT)
-    {
-        wchar_t reason[MSGN];
-        str_copy(reason, COUNTOF(reason), failure_message(err));
-        err_set(err, ERR_PROVIDER, L"%s Its Windows service could not be restarted. Start the %s service from Windows Services.", reason, service_name);
-    }
+    /* FINISH can report a verification error even when ok is true. Recovery depends on service ownership only. */
+    ok = providers_finish_service(service_name, stopped_service, installer_running, ok, out, err, service_ensure_running);
     /* Remove this invocation's downloaded installer, and all but the newest few installation logs. */
-    if (file[0]) DeleteFileW(file);
+    if (file[0] && !installer_running) DeleteFileW(file);
     app_data_directory(base, COUNTOF(base));
     providers_prune_downloads(base);
     if (running) LocalFree(running);
+    if (restart_token) CloseHandle(restart_token);
     free(install);
     free(after);
     return ok;
@@ -1073,9 +1099,13 @@ static void usage_set(UsageResult *out, UsageState state, const wchar_t *format,
 bool count_plex_sessions(const JsonValue *root, int *count)
 {
     const JsonValue *container = json_get(root, L"MediaContainer");
-    if (!container) return false;
+    if (!container || container->kind != JSON_OBJECT) return false;
     const JsonValue *items = json_get(container, L"Metadata");
-    if (!json_int(json_get(container, L"size"), count)) *count = items && items->kind == JSON_ARRAY ? items->count : 0;
+    if (items && items->kind != JSON_ARRAY) return false;
+    const JsonValue *size = json_get(container, L"size");
+    if (!size && !items) return false;
+    if (size && (!json_int(size, count) || *count < 0)) return false;
+    if (items && (!size || items->count > *count)) *count = items->count;
     return true;
 }
 
@@ -1253,7 +1283,11 @@ static bool check_sabnzbd_usage(Providers *providers, UsageResult *out, Err *err
         goto done;
     }
     int slots = 0;
-    if (!json_int(json_get(q, L"noofslots_total"), &slots) && !json_int(json_get(q, L"noofslots"), &slots)) slots = 0;
+    if ((!json_int(json_get(q, L"noofslots_total"), &slots) && !json_int(json_get(q, L"noofslots"), &slots)) || slots < 0)
+    {
+        err_set(err, ERR_PROVIDER, L"SABnzbd did not report a valid queue size.");
+        goto done;
+    }
     if (!json_is_true(q, L"paused") && slots > 0)
     {
         if (slots == 1) usage_set(out, USAGE_IN_USE, L"SABnzbd is downloading 1 item.");
@@ -1271,9 +1305,18 @@ static bool check_sabnzbd_usage(Providers *providers, UsageResult *out, Err *err
         goto done;
     }
     const JsonValue *items = json_get(h, L"slots");
+    if (!items || items->kind != JSON_ARRAY)
+    {
+        err_set(err, ERR_PROVIDER, L"SABnzbd did not return its history list.");
+        goto done;
+    }
     int processing = 0;
-    for (const JsonValue *item = items && items->kind == JSON_ARRAY ? items->first : NULL; item; item = item->next)
-        if (in_list(json_text(item, L"status"), busy_history, COUNTOF(busy_history))) processing++;
+    for (const JsonValue *item = items->first; item; item = item->next)
+    {
+        const wchar_t *status = json_string(item, L"status");
+        if (!status[0]) { err_set(err, ERR_PROVIDER, L"SABnzbd returned an incomplete history entry."); goto done; }
+        if (in_list(status, busy_history, COUNTOF(busy_history))) processing++;
+    }
     if (processing > 0) usage_set(out, USAGE_IN_USE, L"SABnzbd is checking or unpacking a finished download.");
     else usage_set(out, USAGE_IDLE, L"SABnzbd has no active downloads.");
     ok = true;
@@ -1292,7 +1335,7 @@ static bool check_arr_usage(Providers *providers, const ProgramSettings *setting
     /* Frequent, short housekeeping that Radarr and Sonarr run on their own. These do not count as "in use". */
     static const wchar_t *const routine[] =
         { L"RefreshMonitoredDownloads", L"CheckHealth", L"MessagingCleanup", L"Housekeeping", L"RssSync",
-          L"ApplicationUpdate", L"ApplicationUpdateCheck", L"ImportListSync", L"CleanUpRecycleBin", L"Backup" };
+          L"ApplicationUpdateCheck", L"ImportListSync", L"CleanUpRecycleBin", L"Backup" };
     const wchar_t *name = app_name(settings->id);
     wchar_t key[KEYN], address[URLN];
     Url *url = xalloc(sizeof(Url));
@@ -1316,6 +1359,11 @@ static bool check_arr_usage(Providers *providers, const ProgramSettings *setting
     int count = 0;
     for (const JsonValue *command = commands->root->first; command; command = command->next)
     {
+        if (!json_string(command, L"status")[0] || !json_string(command, L"name")[0])
+        {
+            err_set(err, ERR_PROVIDER, L"The application returned an incomplete task list.");
+            goto done;
+        }
         if (!str_ieq(json_text(command, L"status"), L"started") || in_list(json_text(command, L"name"), routine, COUNTOF(routine)))
             continue;
         const wchar_t *label = json_text(command, L"commandName");
@@ -1415,7 +1463,9 @@ static bool check_pulsarr_usage(Providers *providers, const ProgramSettings *set
             const wchar_t *status = json_text(body->root, L"status");
             if (wcscmp(status, L"starting") == 0 || wcscmp(status, L"stopping") == 0)
                 usage_set(out, USAGE_IN_USE, L"Pulsarr is syncing watchlists.");
-            else usage_set(out, USAGE_IDLE, L"Pulsarr is not syncing.");
+            else if (wcscmp(status, L"running") == 0 || wcscmp(status, L"stopped") == 0)
+                usage_set(out, USAGE_IDLE, L"Pulsarr is not starting or stopping.");
+            else ok = err_set(err, ERR_PROVIDER, L"Pulsarr did not return a recognized workflow status.");
         }
         json_free(body);
     }
@@ -1440,7 +1490,22 @@ static CallStatus provider_check(void *context, const ProgramSettings *settings,
 static CallStatus provider_install(void *context, const ProgramSettings *settings, const UpdateResult *update,
     ULONGLONG deadline, UpdateResult *result)
 {
+    if (app_is_development())
+    {
+        *result = *update;
+        result->state = STATE_NEEDS_SETUP;
+        str_copy(result->message, MSGN, L"Development copies only check for updates. Use the installed updater to install them.");
+        return CALL_OK;
+    }
     Providers *providers = context;
+    HANDLE lock = installer_lock(providers->install_lock_name);
+    if (!lock)
+    {
+        *result = *update;
+        result->state = STATE_UPDATE_AVAILABLE;
+        str_copy(result->message, MSGN, L"Update waiting: another installation may still be running.");
+        return CALL_OK;
+    }
     Err err = { 0 };
     UpdateResult *current = xalloc(sizeof(UpdateResult));
     CallStatus status = CALL_OK;
@@ -1451,14 +1516,18 @@ static CallStatus provider_install(void *context, const ProgramSettings *setting
     {
         if (current->state != STATE_UPDATE_AVAILABLE) *result = *current;
         else if (settings->id == APP_RADARR || settings->id == APP_SONARR)
-            ok = install_arr(providers, settings, current, deadline, result, &err);
+        {
+            *result = *current;
+            if (providers_install_ready(providers, settings, result))
+                ok = install_arr(providers, settings, current, deadline, result, &err);
+        }
         else if (!is_administrator())
         {
             *result = *current;
             result->state = STATE_NEEDS_SETUP;
             str_copy(result->message, COUNTOF(result->message), L"Restart Media Center Updater as administrator to install Windows updates automatically.");
         }
-        else ok = install_windows(providers, settings->id, current, result, &err);
+        else ok = install_windows(providers, settings, current, result, lock, &err);
         if (!ok)
         {
             if (err.kind == ERR_TIMEOUT && GetTickCount64() >= deadline) status = CALL_TIMED_OUT;
@@ -1471,6 +1540,7 @@ static CallStatus provider_install(void *context, const ProgramSettings *setting
         }
     }
     free(current);
+    CloseHandle(lock);
     return status;
 }
 
@@ -1488,12 +1558,11 @@ static CallStatus provider_check_usage(void *context, const ProgramSettings *set
     default: ok = check_pulsarr_usage(providers, settings, result, &err);
     }
     if (ok) return CALL_OK;
-    /* Nothing is listening, so the app is not running and nothing can be interrupted. */
-    if (err.kind == ERR_CONNECT) usage_set(result, USAGE_IDLE, L"%s is not running.", name);
-    else if (err.kind == ERR_TIMEOUT && GetTickCount64() >= deadline) return CALL_TIMED_OUT;
-    else
-        usage_set(result, USAGE_UNKNOWN, L"Could not check whether %s is in use, so the update was not installed.%s%s", name,
-            err.kind == ERR_PROVIDER ? L" " : L"", err.kind == ERR_PROVIDER ? err.msg : L"");
+    /* A refused connection can also mean a wrong port or a temporarily unavailable API. */
+    if (err.kind == ERR_TIMEOUT && GetTickCount64() >= deadline) return CALL_TIMED_OUT;
+    bool detail = err.kind == ERR_PROVIDER || err.kind == ERR_CONNECT;
+    usage_set(result, USAGE_UNKNOWN, L"Could not check whether %s is in use, so the update was not installed.%s%s", name,
+        detail ? L" " : L"", detail ? err.msg : L"");
     return CALL_OK;
 }
 

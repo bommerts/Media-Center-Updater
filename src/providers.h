@@ -11,12 +11,16 @@ typedef struct Providers
     HttpSendFn send;                            /* how requests are sent; tests supply canned responses */
     void *send_context;
     wchar_t plex_address[128];
+    const wchar_t *install_lock_name;           /* tests use a private lock */
     const wchar_t *sabnzbd_config_override;     /* tests only */
     const wchar_t *pulsarr_data_override;       /* tests only */
 } Providers;
 
 void providers_init(Providers *providers, HttpSendFn send, void *send_context);   /* send NULL: real requests */
 UpdateProvider providers_interface(Providers *providers);
+bool providers_install_ready(Providers *providers, const ProgramSettings *settings, UpdateResult *out);
+bool providers_finish_service(const wchar_t *name, bool restore, bool installer_running, bool has_result,
+    UpdateResult *out, const Err *err, bool (*ensure_running)(const wchar_t *));
 
 /* How many installation logs are kept for each app, and for this app's own setup program. Pulsarr's installer
    writes several megabytes on every update, so keeping them all fills the data folder. */

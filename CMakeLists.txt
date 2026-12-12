@@ -50,4 +50,5 @@ target_link_libraries(MediaCenterUpdater PRIVATE core comctl32 uxtheme dwmapi gd
 target_link_options(MediaCenterUpdater PRIVATE /MANIFEST:NO $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
 
 add_executable(tests Tests/tests.c)
+target_compile_definitions(tests PRIVATE MCU_INSTALL_SCRIPT=L"${CMAKE_SOURCE_DIR}/Installer/MediaCenterUpdater.iss")
 target_link_libraries(tests PRIVATE core)

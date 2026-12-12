@@ -16,6 +16,8 @@ void store_destroy(SettingsStore *store);
 void store_load(SettingsStore *store, AppSettings *settings);
 /* API keys are encrypted for the current Windows user. On failure `error` says why. */
 bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap);
+/* Only the user's explicit Save connections action can replace unreadable settings. */
+bool store_save_reviewed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap);
 bool store_log(SettingsStore *store, const ActivityEntry *entry);
 /* The most recent entries, newest first. Returns how many were read. */
 int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int max_entries);

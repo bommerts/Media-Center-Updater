@@ -4,6 +4,7 @@
 
 #include "http.h"
 #include "json.h"
+#include "models.h"
 
 #define SELF_UPDATE_RELEASES_PAGE L"https://github.com/bommerts/Media-Center-Updater/releases/latest"
 
@@ -18,6 +19,7 @@ typedef enum { SELF_UPDATE_CURRENT, SELF_UPDATE_FOUND, SELF_UPDATE_FAILED } Self
 
 /* True when this copy is the one the setup program installed, so the setup program can replace it. */
 bool self_update_is_installed_copy(void);
+bool self_update_may_install(const AppSettings *settings, bool automatic);
 /* `error` is filled in for SELF_UPDATE_FAILED. `send` is NULL except in tests. */
 SelfUpdateCheck self_update_check(HttpSendFn send, void *send_context, const wchar_t *current_version,
     SelfUpdateInfo *info, wchar_t *error, size_t error_cap);

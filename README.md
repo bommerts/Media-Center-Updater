@@ -2,7 +2,7 @@
 
 <h1 align="center">Media Center Updater</h1>
 
-<p align="center"><strong>Current version: 0.4.5</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
+<p align="center"><strong>Current version: 0.4.6</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
 
 A Windows app that keeps the software on a home media server up to date. It checks for and installs updates for **Plex Media Server**, **SABnzbd**, **Radarr**, **Sonarr**, and **Pulsarr**, either when you click a button or on a schedule.
 
@@ -75,7 +75,7 @@ If you installed with the setup program, the updater can update itself. In **Set
 
 - **Check for new versions** (on by default) checks GitHub when the app starts and then as often as you choose, and tells you when a new version is out. Choose **Install version …** to install it.
 - **When to check** sets how often that happens: **At regular intervals** (every so many minutes, hours or days, from 15 minutes to 30 days; once a day unless you change it) or **At a set time** on the days of the week you check. The next automatic check is shown underneath.
-- **Install new versions automatically** (off by default) installs new versions without asking. It waits until no app updates are running, then closes, installs, and reopens the updater where it was (window or notification area).
+- **Install new versions automatically** (off by default) installs new versions without asking. It waits until no app updates are running, then closes, installs, and reopens the updater where it was (window or notification area). Turning off automatic checks or installation before setup starts cancels a pending automatic install.
 
 Every download is checked against the SHA-256 checksum published with the GitHub release before it runs. Copies you built yourself can check for new versions, but install them by hand.
 
@@ -92,9 +92,9 @@ Uninstall **Media Center Updater** from Windows **Settings > Apps > Installed ap
 3. **Check & install** checks and immediately applies eligible updates, respecting each program's Automatic install switch.
 4. Optional: turn on **Start with Windows when I sign in**. This creates a Task Scheduler task for the current Windows user that starts the updater in the tray with administrator rights, so there is no elevation prompt at each sign-in. Use this option rather than a shortcut in the Startup folder. It runs after sign-in, not before.
 5. Optional: turn on **Scheduled updates** and choose when to check. **At regular intervals** repeats every so many minutes, hours or days, from 15 minutes to 30 days. **At a set time** runs at one local time on the days of the week you check, such as every day at 3 AM or only on Sundays. Scheduled runs install updates for monitored programs that have Automatic install turned on. The schedule is off by default.
-6. **Settings > Wait while apps are in use** is on for every app, so an update never interrupts an app that is busy. An install for a checked app is skipped while it is in use and tried again about 30 minutes later. If the app cannot be checked, the update also waits and the app shows why. Uncheck an app to update it even while it is busy. Pulsarr requires sign-in by default, so this check needs a Pulsarr API key. The updater reads one from Pulsarr's database on this PC by itself. A **Pulsarr API key** box with a **Find key** button appears only when a key is needed. If Pulsarr has no key yet, create one in Pulsarr under **Utilities > API Keys**, then click **Find key**.
+6. **Settings > Wait while apps are in use** is on by default. The updater checks activity again just before installation. If the app is busy, a scheduled run retries in about 30 minutes or at the next scheduled check, whichever comes first. If the check fails or the response is incomplete, the update waits and the updater shows why. Uncheck an app to update it even while it is busy. Pulsarr requires sign-in by default, so this check needs a Pulsarr API key. The updater reads one from Pulsarr's database on this PC by itself. A **Pulsarr API key** box with a **Find key** button appears only when a key is needed. If Pulsarr has no key yet, create one in Pulsarr under **Utilities > API Keys**, then click **Find key**.
 
-Closing or minimizing the window hides it in the notification area by default. Click the tray icon to reopen it; its menu offers Open, Check for updates, and Exit. Settings let you turn this off, start minimized, and choose a Light, Dark, or system theme. The updater only runs while a Windows user is signed in and the PC is awake. A missed scheduled run happens once when the app next resumes or starts.
+Closing or minimizing the window hides it in the notification area by default. Click the tray icon to reopen it; its menu offers Open, Check for updates, and Exit. Settings let you turn this off, start minimized, and choose a Light, Dark, or system theme. The updater only runs while a Windows user is signed in and the PC is awake. A missed scheduled run happens once when the app next resumes or starts. If the updater cannot save the next run time, the missed run stays due and is retried when saving works again.
 
 ## Supported update methods
 
@@ -112,7 +112,7 @@ The updater only updates existing installations. It does not install missing app
 
 Radarr and Sonarr default to `http://localhost:7878` and `http://localhost:8989`. If yours use a different port, URL base, or HTTPS, change the URL in the app.
 
-They also need an API key, which works like a password that lets the updater check them and ask them to update. When the updater opens, it reads each app's local settings file and fills in any empty key boxes. Keys are saved encrypted for the current Windows account. **Find API keys again** repeats the search and replaces a key only when it finds a matching one. Keys are only read for addresses on this PC; for anything else, copy the key from the app's **Settings > General > Security** and click **Save connections**.
+They also need an API key, which works like a password that lets the updater check them and ask them to update. When the updater opens, it reads each app's local settings file and fills in any empty key boxes. Each saved key is encrypted for the current Windows account, app and server address. Editing the address clears the key box. Find or enter the key for the new address before saving. **Find API keys again** repeats the search and replaces a key only when it finds a matching one. Keys are only read for addresses on this PC; for anything else, copy the key from the app's **Settings > General > Security** and click **Save connections**.
 
 Plex and SABnzbd don't need API keys. Pulsarr's key is only used to check whether it is busy, so it appears under **Wait while apps are in use** when needed.
 
@@ -122,13 +122,13 @@ Automatic Pulsarr updates need its official Windows installer with the Windows s
 
 ## Safety
 
-Updates can briefly interrupt playback or downloads. Installers run one at a time. The app prevents overlapping runs, rechecks versions just before installing, verifies downloads, never reboots Windows, and reports failures for each application separately. It refuses to act when it finds more than one running copy of an app, or a copy running under a different Windows account, so it can't restart the wrong configuration. It keeps existing launch arguments and refuses relative SABnzbd configuration paths.
+Updates can briefly interrupt playback or downloads. Installers run one at a time. The app prevents overlapping runs, rechecks versions just before installing, verifies downloads, never reboots Windows, and reports failures for each application separately. For desktop copies of Plex and SABnzbd, it preserves launch arguments and restarts the app with standard permissions. It stops the update if it finds multiple copies, a different Windows account or session, or a relative SABnzbd configuration path. When setup finishes, it tries to restore previously running services even if the version check fails or Windows needs a restart.
 
-If an installer times out, it's left running and automatic retries for that application pause. Check the installer log and installed version before trying again. The pending marker in `%LOCALAPPDATA%\MediaCenterUpdater\Pending` clears itself once the installer finishes and the new version is confirmed. If an install failed, check the application before deleting its pending marker by hand.
+If an installer times out, the updater lets it finish. Other installations wait until setup exits, even if the updater itself restarts. Automatic retries for the affected application pause until the new version is confirmed. Check the installer log and installed version before trying again. The pending marker in `%LOCALAPPDATA%\MediaCenterUpdater\Pending` clears itself once the installer finishes and the new version is confirmed. If an install failed, check the application before deleting its pending marker by hand.
 
 ## Data
 
-Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. Activity logs rotate at about 2 MB, and crash logs rotate at 512 KB. The newest three installer logs are kept for each app and for the updater's own setup program; older ones, and any installer left behind for more than a day, are removed when the updater starts and after each install. Invalid settings or unreadable encrypted keys turn off the schedule until fixed.
+Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. Activity logs rotate at about 2 MB, and crash logs rotate at 512 KB. The newest three installer logs are kept for each app and for the updater's own setup program; older ones, and any installer left behind for more than a day, are removed when the updater starts and after each install. If settings or encrypted keys cannot be read, automatic updates pause and the original file stays untouched. Review the settings, choose **Save connections**, then re-enable the schedule. The updater keeps one recovery backup in `settings.previous.json`.
 
 ## Building
 
@@ -155,11 +155,11 @@ The normal build asks for administrator rights every time it starts and shares i
 powershell -ExecutionPolicy Bypass -File .\Publish.ps1 -Dev
 ```
 
-It lands in `build\dev`, starts without an administrator prompt, and can run next to an installed copy. Set the `MCU_DEV_DATA` environment variable to a folder before starting it to keep its settings and logs there instead of in `%LOCALAPPDATA%\MediaCenterUpdater`. Without administrator rights it can check for updates but not install them.
+The development copy in `build\dev` can run alongside an installed copy. It checks for updates only, even on a schedule or when run as administrator. It cannot install updates or change the Windows startup task. Its settings and logs go in `%LOCALAPPDATA%\MediaCenterUpdater.Dev` by default. Set `MCU_DEV_DATA` to use another folder.
 
 ### Tests
 
-`Tests\tests.c` covers schedule recovery, daylight-saving time, non-overlapping runs, per-program switches, encrypted settings, reading settings saved by earlier versions, cleaning up old installer logs, failure isolation, URL credentials, version comparisons, and Radarr/Sonarr container detection. The tests use simulated providers and HTTP responses and never install real updates. `Publish.ps1` runs them on every build; add `-SkipTests` to skip them.
+`Tests\tests.c` covers schedule recovery, daylight-saving time, non-overlapping runs, per-program switches, encrypted settings, reading settings saved by earlier versions, cleaning up old installer logs, failure isolation, URL credentials, version comparisons, and Radarr/Sonarr container detection. It also checks for activity changes during downloads, safe restarts, service recovery, canceled self-updates and safe cleanup during upgrades. A short-lived test process verifies that timed-out installers still block other installations. The tests simulate media apps and never install real updates. `Publish.ps1` runs them on every build; add `-SkipTests` to skip them.
 
 The test program can also look at the PC it runs on without changing anything: `tests.exe --inspect-local` checks each app for updates, `--inspect-usage` asks whether each app is busy, `--inspect-pulsarr-key` looks for Pulsarr's API key (it never prints the key), and `--inspect-self-update 0.1.0` finds, downloads and verifies this app's latest release as if version 0.1.0 were installed, without running it.
 

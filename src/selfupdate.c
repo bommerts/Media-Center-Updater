@@ -9,8 +9,16 @@
 #define UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6F1B8C2E-4A3D-4E8B-9C71-2D5A0E7F3B94}_is1"
 #define MAX_INSTALLER_BYTES 500000000ULL
 
+bool self_update_may_install(const AppSettings *settings, bool automatic)
+{
+    return !app_is_development() && (!automatic || (settings->app_update_check && settings->app_update_install));
+}
+
 bool self_update_is_installed_copy(void)
 {
+#ifdef MCU_DEV
+    return false;
+#else
     static volatile LONG cached = -1;
     if (cached < 0)
     {
@@ -21,6 +29,7 @@ bool self_update_is_installed_copy(void)
         InterlockedExchange(&cached, installed ? 1 : 0);
     }
     return cached == 1;
+#endif
 }
 
 static SelfUpdateCheck fail(wchar_t *error, size_t cap, const wchar_t *format, ...)
@@ -226,15 +235,21 @@ void self_update_installer_script(StrBuf *script, const wchar_t *installer_path,
     /* Check again right before running, in case the file changed after the app verified it. */
     sb_append(script, L"\nif ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ");
     append_quoted(script, checksum);
-    sb_appendf(script, L") { exit 1 }\nStart-Process -FilePath $file -ArgumentList @('%s', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/RELAUNCH=%s', ",
+    sb_appendf(script, L") { exit 1 }\n$setup = Start-Process -PassThru -FilePath $file -ArgumentList @('%s', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/RELAUNCH=%s', ",
         reopen_in_tray ? L"/VERYSILENT" : L"/SILENT", reopen_in_tray ? L"tray" : L"window");
     append_quoted(script, log_argument);
-    sb_append(script, L")");
+    /* Hold the inherited lock through setup only, without waiting for the reopened updater. */
+    sb_append(script, L")\n$setup.WaitForExit()");
 }
 
 bool self_update_start_installer(const wchar_t *installer_path, const wchar_t *sha256, bool reopen_in_tray,
     wchar_t *error, size_t error_cap)
 {
+    if (app_is_development())
+    {
+        str_copy(error, error_cap, L"Development copies cannot install updates.");
+        return false;
+    }
     if (!is_hex64(sha256))
     {
         str_copy(error, error_cap, L"Invalid checksum.");
@@ -257,8 +272,10 @@ bool self_update_start_installer(const wchar_t *installer_path, const wchar_t *s
     path_dirname(directory, COUNTOF(directory), installer_path);
     const wchar_t *arguments[] = { L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"Bypass", L"-WindowStyle", L"Hidden",
         L"-EncodedCommand", encoded };
-    ok = ok && proc_start(powershell, arguments, COUNTOF(arguments), directory);
+    HANDLE lock = installer_lock(INSTALL_LOCK);
+    ok = ok && lock && proc_install(lock, powershell, arguments, COUNTOF(arguments), directory, 0, NULL) == PROC_OK;
+    if (lock) CloseHandle(lock);
     free(encoded);
-    if (!ok) str_copy(error, error_cap, L"Windows could not start the update.");
+    if (!ok) str_copy(error, error_cap, lock ? L"Windows could not start the update." : L"Another installation may still be running. Try again later.");
     return ok;
 }

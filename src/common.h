@@ -82,7 +82,8 @@ bool path_same(const wchar_t *a, const wchar_t *b);
 void folder_local_app_data(wchar_t *dst, size_t cap);
 void folder_program_data(wchar_t *dst, size_t cap);
 void folder_system(wchar_t *dst, size_t cap);
-void app_data_directory(wchar_t *dst, size_t cap);   /* %LOCALAPPDATA%\MediaCenterUpdater */
+bool app_is_development(void);
+void app_data_directory(wchar_t *dst, size_t cap);
 void app_exe_path(wchar_t *dst, size_t cap);
 void app_exe_directory(wchar_t *dst, size_t cap);
 

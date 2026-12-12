@@ -170,7 +170,8 @@ int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, b
                         notify_result(coordinator, result);
                         write_activity(coordinator, name, result->message, result->state == STATE_ERROR);
                         if (result->state == STATE_UPDATED || result->state == STATE_RESTART_REQUIRED) updated++;
-                        else needs_attention++;
+                        else if (result->state == STATE_UPDATE_AVAILABLE) waiting++;
+                        else if (result->state != STATE_UP_TO_DATE) needs_attention++;
                     }
                 }
                 else available++;
@@ -190,7 +191,7 @@ int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, b
     }
 
     wchar_t waiting_text[80] = L"";
-    if (waiting > 0) str_fmt(waiting_text, COUNTOF(waiting_text), L"%d waiting until the app is not in use, ", waiting);
+    if (waiting > 0) str_fmt(waiting_text, COUNTOF(waiting_text), L"%d waiting, ", waiting);
     str_fmt(text, COUNTOF(text), L"Finished: %d updated, %d updates available, %s%d need attention.",
         updated, available, waiting_text, needs_attention);
     notify_summary(coordinator, text, true);
@@ -221,9 +222,14 @@ ScheduleCheck coordinator_schedule_due(Coordinator *coordinator, wchar_t *error,
     DateTimeOffset now = dto_now();
     if (settings->next_run.ticks > now.ticks) return SCHEDULE_NOT_DUE;
     /* Persist the next due time before running. */
+    DateTimeOffset previous = settings->last_scheduled_run, due = settings->next_run;
     settings->last_scheduled_run = now;
     settings->next_run = coordinator_compute_next_run(&settings->schedule, now);
-    return store_save(coordinator->store, settings, error, error_cap) ? SCHEDULE_DUE : SCHEDULE_SAVE_FAILED;
+    if (store_save(coordinator->store, settings, error, error_cap)) return SCHEDULE_DUE;
+    /* Nothing ran. Keep the original due time so the next timer tick retries the save. */
+    settings->last_scheduled_run = previous;
+    settings->next_run = due;
+    return SCHEDULE_SAVE_FAILED;
 }
 
 void coordinator_schedule_finished(Coordinator *coordinator, int waiting)

@@ -88,50 +88,19 @@ begin
   Result := WizardSilent and (CompareText(ExpandConstant('{param:RELAUNCH|}'), Mode) = 0);
 end;
 
-// Versions up to 0.3.2 were built on .NET and installed several hundred support files and folders
-// next to the program. The app is now a single program, so an upgrade removes what they left behind.
-// MediaCenterUpdater.dll only exists where one of those versions was installed, so nothing is
-// touched in any other folder.
-procedure RemoveEarlierDotNetFiles;
+// Remove only the old app's own files, after setup has placed the new executable.
+// Shared runtime files and other contents of a custom install folder are left alone.
+procedure CurStepChanged(CurStep: TSetupStep);
 var
-  App, Folders, Name: String;
-  Comma: Integer;
+  App: String;
 begin
+  if CurStep <> ssPostInstall then
+    Exit;
   App := ExpandConstant('{app}');
   if not FileExists(App + '\MediaCenterUpdater.dll') then
     Exit;
-  DelTree(App + '\*.dll', False, True, False);
-  DelTree(App + '\*.winmd', False, True, False);
-  DelTree(App + '\*.pri', False, True, False);
-  DelTree(App + '\*.json', False, True, False);
+  DeleteFile(App + '\MediaCenterUpdater.deps.json');
+  DeleteFile(App + '\MediaCenterUpdater.runtimeconfig.json');
   DeleteFile(App + '\MediaCenterUpdater.pdb');
-  DeleteFile(App + '\createdump.exe');
-  DeleteFile(App + '\RestartAgent.exe');
-  Folders := 'Assets,Microsoft.UI.Xaml,af-ZA,am-ET,ar-SA,as-IN,az-Latn-AZ,bg-BG,bn-IN,bs-Latn-BA,ca-ES,ca-Es-VALENCIA,' +
-    'cs-CZ,cs,cy-GB,da-DK,de-DE,de,el-GR,en-GB,en-us,es-ES,es-MX,es,et-EE,eu-ES,fa-IR,fi-FI,fil-PH,fr-CA,fr-FR,fr,' +
-    'ga-IE,gd-gb,gl-ES,gu-IN,he-IL,hi-IN,hr-HR,hu-HU,hy-AM,id-ID,is-IS,it-IT,it,ja-JP,ja,ka-GE,kk-KZ,km-KH,kn-IN,' +
-    'ko-KR,ko,kok-IN,lb-LU,lo-LA,lt-LT,lv-LV,mi-NZ,mk-MK,ml-IN,mr-IN,ms-MY,mt-MT,nb-NO,ne-NP,nl-NL,nn-NO,or-IN,' +
-    'pa-IN,pl-PL,pl,pt-BR,pt-PT,quz-PE,ro-RO,ru-RU,ru,sk-SK,sl-SI,sq-AL,sr-Cyrl-BA,sr-Cyrl-RS,sr-Latn-RS,sv-SE,' +
-    'ta-IN,te-IN,th-TH,tr-TR,tr,tt-RU,ug-CN,uk-UA,ur-PK,uz-Latn-UZ,vi-VN,zh-CN,zh-Hans,zh-Hant,zh-TW';
-  while Folders <> '' do
-  begin
-    Comma := Pos(',', Folders);
-    if Comma = 0 then
-    begin
-      Name := Folders;
-      Folders := '';
-    end
-    else
-    begin
-      Name := Copy(Folders, 1, Comma - 1);
-      Delete(Folders, 1, Comma);
-    end;
-    DelTree(App + '\' + Name, True, True, True);
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssInstall then
-    RemoveEarlierDotNetFiles;
+  DeleteFile(App + '\MediaCenterUpdater.dll');
 end;

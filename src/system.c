@@ -105,18 +105,42 @@ static TOKEN_USER *token_user(HANDLE process)
     return user;
 }
 
-bool proc_same_user(DWORD id, bool *known)
+static bool standard_token(HANDLE token)
 {
-    *known = false;
+    TOKEN_ELEVATION elevation;
+    DWORD size;
+    return token && GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+        !elevation.TokenIsElevated;
+}
+
+HANDLE proc_restart_token(DWORD id)
+{
+    DWORD session, current_session;
+    if (!ProcessIdToSessionId(id, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &current_session) ||
+        session != current_session) return NULL;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
-    if (!process) return false;
+    if (!process) return NULL;
     TOKEN_USER *owner = token_user(process), *current = token_user(GetCurrentProcess());
-    CloseHandle(process);
     bool same = owner && current && EqualSid(owner->User.Sid, current->User.Sid);
-    *known = owner && current;
     free(owner);
     free(current);
-    return same;
+    HANDLE original = NULL, restart = NULL;
+    if (same && OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &original))
+    {
+        HANDLE source = original;
+        TOKEN_LINKED_TOKEN linked = { 0 };
+        DWORD size;
+        /* A previously elevated app may have a matching standard token. Never fall back to the updater's token. */
+        if (!standard_token(original) && GetTokenInformation(original, TokenLinkedToken, &linked, sizeof(linked), &size))
+            source = linked.LinkedToken;
+        if (standard_token(source))
+            DuplicateTokenEx(source, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, NULL,
+                SecurityImpersonation, TokenPrimary, &restart);
+        if (linked.LinkedToken) CloseHandle(linked.LinkedToken);
+        CloseHandle(original);
+    }
+    CloseHandle(process);
+    return restart;
 }
 
 void proc_append_argument(StrBuf *command_line, const wchar_t *argument)
@@ -255,18 +279,69 @@ ProcStatus proc_run(const wchar_t *program, const wchar_t *const *arguments, int
     return status;
 }
 
-bool proc_start(const wchar_t *program, const wchar_t *const *arguments, int count, const wchar_t *directory)
+bool proc_restart(HANDLE token, const wchar_t *program, const wchar_t *const *arguments, int count, const wchar_t *directory)
 {
+    if (!standard_token(token)) return false;
     StrBuf command_line;
     build_command_line(&command_line, program, arguments, count);
     STARTUPINFOW startup = { sizeof(startup) };
     PROCESS_INFORMATION process = { 0 };
-    BOOL started = CreateProcessW(program, command_line.p, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, directory, &startup, &process);
+    BOOL started = CreateProcessWithTokenW(token, 0, program, command_line.p, CREATE_NO_WINDOW, NULL, directory, &startup, &process);
     sb_free(&command_line);
     if (!started) return false;
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return true;
+}
+
+HANDLE installer_lock(const wchar_t *name)
+{
+    /* The object's lifetime, not thread ownership, is the lock. Only the first creator can proceed. */
+    HANDLE lock = CreateMutexW(NULL, FALSE, name);
+    if (lock && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(lock);
+        return NULL;
+    }
+    return lock;
+}
+
+ProcStatus proc_install(HANDLE lock, const wchar_t *program, const wchar_t *const *arguments, int count,
+    const wchar_t *directory, DWORD timeout_ms, DWORD *exit_code)
+{
+    /* Give setup only its own copy of the lock. Its last handle closes automatically when setup exits. */
+    HANDLE child_lock = NULL, self = GetCurrentProcess();
+    if (!lock || (timeout_ms && !exit_code) || !DuplicateHandle(self, lock, self, &child_lock, SYNCHRONIZE, TRUE, 0))
+        return PROC_START_FAILED;
+    STARTUPINFOEXW startup = { 0 };
+    startup.StartupInfo.cb = sizeof(startup);
+    PROCESS_INFORMATION process = { 0 };
+    SIZE_T bytes = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+    startup.lpAttributeList = xmalloc(bytes);
+    BOOL started = FALSE;
+    if (InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes))
+    {
+        if (UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                &child_lock, sizeof(child_lock), NULL, NULL))
+        {
+            StrBuf command;
+            build_command_line(&command, program, arguments, count);
+            started = CreateProcessW(program, command.p, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                NULL, directory, &startup.StartupInfo, &process);
+            sb_free(&command);
+        }
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+    }
+    free(startup.lpAttributeList);
+    CloseHandle(child_lock);
+    if (!started) return PROC_START_FAILED;
+    CloseHandle(process.hThread);
+    ProcStatus status = PROC_OK;
+    if (timeout_ms && (WaitForSingleObject(process.hProcess, timeout_ms) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(process.hProcess, exit_code))) status = PROC_TIMED_OUT;
+    CloseHandle(process.hProcess);
+    return status;
 }
 
 bool is_administrator(void)
@@ -320,8 +395,6 @@ DWORD service_state(const wchar_t *name)
     return state;
 }
 
-bool service_running(const wchar_t *name) { return service_state(name) == SERVICE_RUNNING; }
-
 bool service_wait_state(const wchar_t *name, DWORD desired_state, DWORD timeout_ms, DWORD poll_ms)
 {
     SC_HANDLE manager, service = open_service(name, SERVICE_QUERY_STATUS, &manager);
@@ -362,6 +435,15 @@ DWORD service_start(const wchar_t *name)
     CloseServiceHandle(service);
     CloseServiceHandle(manager);
     return error == ERROR_SERVICE_ALREADY_RUNNING ? 0 : error;
+}
+
+bool service_ensure_running(const wchar_t *name)
+{
+    DWORD state = service_state(name);
+    if (state == SERVICE_RUNNING) return true;
+    if (state == SERVICE_STOP_PENDING && !service_wait_state(name, SERVICE_STOPPED, 30000, 500)) return false;
+    if (state != SERVICE_START_PENDING && service_start(name) != 0) return false;
+    return service_wait_state(name, SERVICE_RUNNING, 30000, 500);
 }
 
 /* ---- Registry ---- */

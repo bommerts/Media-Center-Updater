@@ -95,6 +95,7 @@ static struct
 
     /* Updates to this app itself. */
     bool has_app_update, app_update_busy, app_update_checked, install_in_tray;
+    bool install_automatic, install_canceled;
     SelfUpdateInfo app_update;
     int64_t next_app_update_attempt;
     wchar_t installer_path[PATHN];
@@ -257,7 +258,7 @@ static void refresh_row(ProgramRow *row)
     set_text(row->version, version);
     set_text(row->message_text, row->message);
     enable(row->monitor, row->editable);
-    enable(row->auto_install, row->settings->enabled && row->editable);
+    enable(row->auto_install, !app_is_development() && row->settings->enabled && row->editable);
     enable(row->usage, row->editable);
 }
 
@@ -1062,7 +1063,7 @@ static void refresh_preferences(void)
     InvalidateRect(W.panels[1].window, NULL, FALSE);
 }
 
-static bool save_settings(bool save_connections)
+static bool save_preferences(bool save_connections, bool reviewed)
 {
     static const wchar_t *const themes[] = { L"Dark", L"Light", L"System" };
     if (W.initializing) return true;
@@ -1090,8 +1091,13 @@ static bool save_settings(bool save_connections)
         get_text(W.sonarr_url, program(APP_SONARR)->server_url, URLN, true);
         get_text(W.sonarr_key, program(APP_SONARR)->api_key, KEYN, true);
     }
-    bool ok = !schedule_changed || coordinator_recalculate_schedule(W.coordinator, error, COUNTOF(error));
-    ok = ok && store_save(W.store, settings, error, COUNTOF(error));
+    if (schedule_changed)
+    {
+        if (schedule) settings->next_run = coordinator_compute_next_run(&timing, dto_now());
+        else settings->next_run.has = false;
+    }
+    bool ok = reviewed ? store_save_reviewed(W.store, settings, error, COUNTOF(error))
+        : store_save(W.store, settings, error, COUNTOF(error));
     if (ok) set_text(W.settings_status, L"Preferences saved.");
     else
     {
@@ -1101,6 +1107,8 @@ static bool save_settings(bool save_connections)
     }
     return ok;
 }
+
+static bool save_settings(bool save_connections) { return save_preferences(save_connections, false); }
 
 static void preference_changed(void)
 {
@@ -1125,7 +1133,7 @@ static void set_busy(bool is_busy)
     bool connection_controls = !is_busy && !W.retrieving_keys;
     bool schedule = !is_busy && W.settings->schedule_enabled;
     enable(W.check, connection_controls);
-    enable(W.install, connection_controls);
+    enable(W.install, !app_is_development() && connection_controls);
     enable(W.schedule_check_now, connection_controls);
     ui_spinner_set(W.busy_ring, is_busy);
     enable(W.save_connections, connection_controls);
@@ -1136,10 +1144,10 @@ static void set_busy(bool is_busy)
     enable(W.sonarr_key, connection_controls);
     enable(W.pulsarr_key, connection_controls);
     enable(W.find_pulsarr_key, connection_controls);
-    enable(W.schedule_toggle, !is_busy);
+    enable(W.schedule_toggle, !is_busy && !W.store->load_warning[0]);
     enable_timing(&W.schedule_timing, schedule);
-    enable(W.elevate, connection_controls);
-    enable(W.startup, !is_busy);
+    enable(W.elevate, !app_is_development() && connection_controls);
+    enable(W.startup, !app_is_development() && !is_busy);
     for (int i = 0; i < APP_COUNT; i++)
     {
         W.rows[i].editable = !is_busy;
@@ -1181,7 +1189,7 @@ static DWORD WINAPI run_thread(LPVOID parameter)
 static void start_run(bool install, bool scheduled)
 {
     RunJob *job = xalloc(sizeof(RunJob));
-    job->install = install;
+    job->install = install && !app_is_development();
     job->scheduled = scheduled;
     if (!coordinator_begin(W.coordinator, &job->snapshot))
     {
@@ -1429,7 +1437,7 @@ static void check_app_update(bool automatic)
 
 static void maybe_install_app_update(void)
 {
-    if (W.has_app_update && W.settings->app_update_install && !busy() && !W.retrieving_keys && !W.dialog_open &&
+    if (W.has_app_update && self_update_may_install(W.settings, true) && !busy() && !W.retrieving_keys && !W.dialog_open &&
         time_now() >= W.next_app_update_attempt)
         install_app_update(true);
 }
@@ -1488,7 +1496,7 @@ static void update_check_finished(UpdateCheckJob *job)
 /* Called by the 30-second timer. Checks once per app start and then at the chosen times, and installs when allowed. */
 static void evaluate_app_update(void)
 {
-    if (W.app_update_busy || W.exiting || !self_update_is_installed_copy() || !W.settings->app_update_check) return;
+    if (W.app_update_busy || W.exiting || W.store->load_warning[0] || !self_update_is_installed_copy() || !W.settings->app_update_check) return;
     if (time_now() < W.next_app_update_attempt) return;
     if (!W.has_app_update)
     {
@@ -1523,7 +1531,9 @@ static void install_app_update(bool automatic)
         set_text(W.app_update_status, L"Wait for the current check or installation to finish, then try again.");
         return;
     }
-    if (!save_settings(true)) return;
+    if (!self_update_may_install(W.settings, automatic) || !save_settings(true)) return;
+    W.install_automatic = automatic;
+    W.install_canceled = false;
     wchar_t text[VERN + 64];
     W.app_update_busy = true;
     refresh_app_update_controls();
@@ -1557,9 +1567,21 @@ static void close_window(void)
     DestroyWindow(W.window);
 }
 
+static bool cancel_app_install(const wchar_t *file)
+{
+    if (!W.install_canceled && self_update_may_install(W.settings, W.install_automatic)) return false;
+    if (file[0]) DeleteFileW(file);
+    W.app_update_busy = false;
+    set_text(W.app_update_status, L"Automatic installation canceled. The update is still available.");
+    show_summary(L"Update canceled", L"Automatic installation was turned off. No setup program was started.", NOTICE_INFO);
+    refresh_app_update_controls();
+    return true;
+}
+
 static void start_app_installer(void)
 {
     wchar_t error[MSGN];
+    if (cancel_app_install(W.installer_path)) return;
     if (!self_update_start_installer(W.installer_path, W.app_update.sha256, W.install_in_tray, error, COUNTOF(error)))
     {
         app_update_failed(error, false);
@@ -1571,6 +1593,7 @@ static void start_app_installer(void)
 static void update_download_finished(UpdateDownloadJob *job)
 {
     wchar_t text[VERN + 160];
+    if (cancel_app_install(job->file)) return;
     if (!job->ok)
     {
         app_update_failed(job->error, job->automatic);
@@ -1628,7 +1651,18 @@ static void request_exit(void)
         show_notice(L"An update operation is running", L"Wait for the current check or installation to finish before exiting. You can minimize the app while it works.");
         return;
     }
-    if (!save_settings(true)) return;
+    if (!W.store->load_warning[0] && !save_settings(true))
+    {
+        /* Bad connection details or a failed write must not leave the user unable to exit. */
+        show_window();
+        W.dialog_open = true;
+        int answer = IDNO;
+        TaskDialog(W.window, NULL, L"Media Center Updater", L"Exit without saving changes?",
+            L"Your settings could not be saved. Choose No to review them.", TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            TD_WARNING_ICON, &answer);
+        W.dialog_open = false;
+        if (answer != IDYES) return;
+    }
     close_window();
 }
 
@@ -1639,15 +1673,12 @@ static void on_close(void)
         DestroyWindow(W.window);
         return;
     }
-    bool to_tray = W.settings->minimize_to_tray && W.tray.added;
-    if (busy() && !to_tray)
+    if (W.settings->minimize_to_tray && W.tray.added)
     {
-        show_notice(L"An update operation is running", L"Wait for the current check or installation to finish before exiting.");
-        return;
+        if (!busy() && !W.store->load_warning[0]) save_settings(true);
+        hide_to_tray();
     }
-    if (!busy()) save_settings(true);
-    if (to_tray) hide_to_tray();
-    else close_window();
+    else request_exit();
 }
 
 static void show_tray_menu(void)
@@ -1672,9 +1703,9 @@ static void show_tray_menu(void)
 static void schedule_tick(void)
 {
     wchar_t error[MSGN];
-    if (W.exiting) return;
+    if (W.exiting || W.dialog_open) return;
     evaluate_app_update();
-    if (W.exiting || W.app_update_busy || W.retrieving_keys || busy() || !W.settings->schedule_enabled) return;
+    if (W.exiting || W.app_update_busy || W.retrieving_keys || busy() || W.store->load_warning[0] || !W.settings->schedule_enabled) return;
     switch (coordinator_schedule_due(W.coordinator, error, COUNTOF(error)))
     {
     case SCHEDULE_DUE: start_run(true, true); break;
@@ -1824,6 +1855,16 @@ static void on_command(int id, int code, HWND control)
             apply_theme();
         }
         break;
+    case ID_RADARR_URL: case ID_SONARR_URL:
+        if (code == EN_CHANGE && !W.initializing)
+        {
+            /* Clear the old key as soon as the address changes, before any automatic save or check. */
+            HWND key = id == ID_RADARR_URL ? W.radarr_key : W.sonarr_key;
+            if (GetWindowTextLengthW(key)) SetWindowTextW(key, L"");
+            set_text(id == ID_RADARR_URL ? W.radarr_key_status : W.sonarr_key_status,
+                L"Address changed. Find the matching key again or enter the key for this address.");
+        }
+        break;
     case ID_PULSARR_KEY:
         if (code == EN_CHANGE && !W.initializing)
         {
@@ -1848,6 +1889,8 @@ static void on_command(int id, int code, HWND control)
         {
             save_settings(false);
             refresh_app_update_controls();
+            if (W.app_update_busy && W.install_automatic && !self_update_may_install(W.settings, true))
+                W.install_canceled = true;
             /* Turning on automatic install acts on an update that was already found. */
             if (W.has_app_update && W.settings->app_update_check && W.settings->app_update_install)
                 W.next_app_update_attempt = time_now();
@@ -1857,7 +1900,12 @@ static void on_command(int id, int code, HWND control)
     case ID_APP_UPDATE_INSTALL: install_app_update(false); break;
     case ID_FIND_KEYS: refresh_detected_setup(true); break;
     case ID_SAVE_CONNECTIONS:
-        if (save_settings(true)) set_text(W.settings_status, L"Connection details saved. Check for updates to test them.");
+        if (save_preferences(true, true))
+        {
+            set_busy(busy());
+            set_text(W.settings_status, L"Connection details saved. Check for updates to test them.");
+            show_summary(L"Settings saved", L"Check for updates to test your connections.", NOTICE_SUCCESS);
+        }
         break;
     case ID_ELEVATE:
         if (busy() || !save_settings(true)) break;
@@ -2081,7 +2129,7 @@ static void create_updates_tab(HWND parent)
         str_fmt(name, COUNTOF(name), L"Automatically install updates for %s", app_name(id));
         row->auto_install = ui_button(parent, ID_AUTO_INSTALL + i, name, BUTTON_SWITCH, SURFACE_CARD);
         set_checked(row->monitor, row->settings->enabled);
-        set_checked(row->auto_install, row->settings->auto_install);
+        set_checked(row->auto_install, !app_is_development() && row->settings->auto_install);
     }
     W.activity_title = label(parent, L"Recent activity", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
     W.open_logs = ui_button(parent, ID_OPEN_LOGS, L"Open log folder", BUTTON_STANDARD, SURFACE_PAGE);
@@ -2272,7 +2320,12 @@ static void load_controls(void)
     StartupState startup = startup_state(text, COUNTOF(text));
     set_checked(W.startup, startup == STARTUP_ON);
     if (startup == STARTUP_UNKNOWN) ui_set_text(W.settings_status, text);
+#ifdef MCU_DEV
+    info_open(&W.administrator, false);
+    set_text(W.settings_status, L"Development copy. Checks only, including scheduled runs.");
+#else
     info_open(&W.administrator, !is_administrator());
+#endif
 
     W.activity_count = store_read_recent_activity(W.store, W.activity, ACTIVITY_ROWS);
     refresh_activity();

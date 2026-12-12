@@ -95,6 +95,7 @@ typedef struct FakeProvider
     ApplicationId checked[32], installed[32], usage_checked[32];
     int checked_count, installed_count, usage_count;
     int fail_id;
+    bool defer_install;
     UsageState usage[APP_COUNT];
     HANDLE block;
 } FakeProvider;
@@ -118,6 +119,11 @@ static CallStatus fake_install(void *context, const ProgramSettings *settings, c
     (void)deadline;
     fake->installed[fake->installed_count++] = settings->id;
     *result = *update;
+    if (fake->defer_install)
+    {
+        str_copy(result->message, MSGN, L"Update waiting: another install is running.");
+        return CALL_OK;
+    }
     result->state = STATE_UPDATED;
     str_copy(result->installed_version, COUNTOF(result->installed_version), L"2.0.0");
     str_copy(result->message, COUNTOF(result->message), L"Updated.");
@@ -182,6 +188,7 @@ typedef struct FakeHttp
     int path_count, authenticated, posts;
     const wchar_t *installed_version, *available_version;
     bool installable, docker;
+    const char *commands;
 } FakeHttp;
 
 static HttpStatus fake_send(void *context, const HttpRequest *request, HttpResponse *response)
@@ -196,11 +203,13 @@ static HttpStatus fake_send(void *context, const HttpRequest *request, HttpRespo
     if (request->method && wcscmp(request->method, L"POST") == 0) http->posts++;
     if (request->headers && wcsstr(request->headers, L"X-Api-Key: test-token\r\n")) http->authenticated++;
     bool status_path = str_iends(url->path, L"/status");
+    bool commands = str_iends(url->path, L"/command");
     free(url);
     if (http->refuse) return HTTP_E_CONNECT;
     if (http->feed)
     {
-        if (status_path)
+        if (commands && http->commands) strcpy_s(body, sizeof(body), http->commands);
+        else if (status_path)
             _snprintf_s(body, sizeof(body), _TRUNCATE, "{\"version\":\"%ls\",\"isDocker\":%s,\"packageUpdateMechanism\":\"builtIn\"}",
                 http->installed_version, http->docker ? "true" : "false");
         else
@@ -393,17 +402,48 @@ static void test_settings(void)
         L"Dark and tray defaults, schedule requires opt-in");
     make_store(&store, L"secrets");
     str_copy(defaults->programs[2].api_key, KEYN, L"test-key-not-real-4321");
+    /* Pulsarr still uses the original Windows encryption format, just like Radarr and Sonarr in 0.4.5. */
+    str_copy(defaults->programs[APP_PULSARR].api_key, KEYN, L"test-key-not-real-legacy");
     check(store_save(&store, defaults, error, COUNTOF(error)), L"Settings can be saved");
     sub_path(path, COUNTOF(path), store.data_directory, L"settings.json");
     file_read_all(path, 1 << 20, &data, &length);
     check(data && !strstr(data, "test-key-not-real"), L"API keys are encrypted on disk");
+    char *legacy = strstr(data, "dpapi:");
+    char *end = legacy ? strchr(legacy, '"') : NULL;
+    check(end && end - legacy < 2048, L"An earlier encrypted key is available for the upgrade test");
+    *end = 0;
+    char old_settings[4096];
+    _snprintf_s(old_settings, sizeof(old_settings), _TRUNCATE,
+        "{\"Programs\":[{\"Id\":3,\"ServerUrl\":\"http://localhost:8989\",\"ApiKey\":\"%s\"}]}", legacy);
     free(data);
     store_load(&store, loaded);
     check(wcscmp(loaded->programs[2].api_key, defaults->programs[2].api_key) == 0, L"API keys round-trip for the Windows user");
     check(wcscmp(defaults->programs[2].api_key, L"test-key-not-real-4321") == 0, L"Saving does not replace the in-memory API key");
+    file_read_all(path, 1 << 20, &data, &length);
+    char *port = data ? strstr(data, "localhost:7878") : NULL;
+    check(port && strstr(data, "dpapi2:"), L"Saved Radarr keys are protected for a specific address");
+    memcpy(port, "localhost:9999", 14);
+    write_text(path, data);
+    free(data);
+    store_load(&store, loaded);
+    check(!loaded->programs[APP_RADARR].api_key[0] && store.load_warning[0] && !store_save(&store, loaded, error, COUNTOF(error)),
+        L"Editing the saved server address cannot send its old key to a different port or silently replace it");
     write_text(path, "{ broken");
     store_load(&store, loaded);
     check(!loaded->schedule_enabled && store.load_warning[0], L"Corrupt settings cannot resume automatic updates");
+    check(!store_save(&store, loaded, error, COUNTOF(error)) &&
+        file_read_all(path, 1 << 20, &data, &length) == FR_OK && !strcmp(data, "{ broken"),
+        L"Startup discovery and other automatic saves preserve a damaged settings file");
+    free(data);
+    check(store_save_reviewed(&store, loaded, error, COUNTOF(error)) && !store.load_warning[0],
+        L"An explicit save after review unlocks future saves");
+    sub_path(path, COUNTOF(path), store.data_directory, L"settings.previous.json");
+    check(file_read_all(path, 1 << 20, &data, &length) == FR_OK && !strcmp(data, "{ broken"),
+        L"Recovery keeps the original settings as a single backup");
+    free(data);
+    str_copy(loaded->programs[APP_SONARR].server_url, URLN, L"https://user:secret@localhost:8989");
+    check(!store_save(&store, loaded, error, COUNTOF(error)) && !wcsstr(error, L"secret"),
+        L"Addresses containing passwords cannot be saved in clear text");
     settings_defaults(loaded);
     bool all_wait = true;
     for (int i = 0; i < loaded->program_count; i++) all_wait = all_wait && loaded->programs[i].wait_while_in_use;
@@ -411,6 +451,15 @@ static void test_settings(void)
 
     make_store(&upgrade, L"upgrade");
     sub_path(path, COUNTOF(path), upgrade.data_directory, L"settings.json");
+    write_text(path, old_settings);
+    store_load(&upgrade, loaded);
+    check(!upgrade.load_warning[0] && !wcscmp(settings_program(loaded, APP_SONARR)->api_key, L"test-key-not-real-legacy") &&
+        store_save(&upgrade, loaded, error, COUNTOF(error)) && file_read_all(path, 1 << 20, &data, &length) == FR_OK &&
+        strstr(data, "dpapi2:") && !strstr(data, "dpapi:"), L"Existing Sonarr keys upgrade on save without re-entry");
+    free(data);
+    store_load(&upgrade, loaded);
+    check(!upgrade.load_warning[0] && !wcscmp(settings_program(loaded, APP_SONARR)->api_key, L"test-key-not-real-legacy"),
+        L"An upgraded key still works for the saved Sonarr address");
     write_text(path, "{\"Programs\":[{\"Id\":0,\"WaitWhileInUse\":false},{\"Id\":4,\"WaitWhileInUse\":false}]}");
     store_load(&upgrade, loaded);
     all_wait = loaded->program_count == APP_COUNT;
@@ -586,6 +635,15 @@ static void test_coordinator(void)
     coordinator_evaluate_schedule(&coordinator);
     check(fake.checked_count == 3 && settings->next_run.ticks <= time_now() + IN_USE_RETRY_MINUTES * TICKS_PER_MINUTE + 5 * TICKS_PER_SECOND,
         L"A scheduled update that waited for a busy app retries in about 30 minutes");
+    fake.usage[APP_PLEX] = USAGE_IDLE;
+    fake.defer_install = true;
+    settings->schedule.mode = SCHEDULE_INTERVAL;
+    settings->schedule.interval_minutes = 24 * 60;
+    settings->next_run = dto_from_ticks(time_now() - TICKS_PER_MINUTE);
+    coordinator_evaluate_schedule(&coordinator);
+    check(fake.checked_count == 6 && settings->next_run.ticks > time_now() &&
+        settings->next_run.ticks <= time_now() + IN_USE_RETRY_MINUTES * TICKS_PER_MINUTE + 5 * TICKS_PER_SECOND,
+        L"An install deferred after the initial activity check also gets the shorter retry interval");
 
     make_store(&store, L"failure");
     coordinator_init(&coordinator, settings, &store, fake_provider(&fake));
@@ -627,10 +685,23 @@ static void test_coordinator(void)
     check(fake.checked_count == 1 && settings->next_run.ticks > time_now(), L"A missed schedule runs once and advances to the next interval");
     store_load(&store, loaded);
     check(loaded->next_run.has && loaded->next_run.ticks == settings->next_run.ticks, L"Next scheduled run survives restart");
+    wchar_t blocked[PATHN], error[MSGN];
+    sub_path(blocked, PATHN, store.data_directory, L"settings.json.tmp");
+    HANDLE deny = CreateFileW(blocked, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    check(deny != INVALID_HANDLE_VALUE, L"Simulate a temporarily locked settings file");
+    DateTimeOffset last = settings->last_scheduled_run, due = dto_from_ticks(time_now() - TICKS_PER_MINUTE);
+    settings->next_run = due;
+    check(coordinator_schedule_due(&coordinator, error, COUNTOF(error)) == SCHEDULE_SAVE_FAILED &&
+        settings->last_scheduled_run.ticks == last.ticks && settings->next_run.ticks == due.ticks,
+        L"A failed schedule save preserves both the previous run and the overdue check");
+    CloseHandle(deny);
+    coordinator_evaluate_schedule(&coordinator);
+    coordinator_evaluate_schedule(&coordinator);
+    check(fake.checked_count == 2 && settings->next_run.ticks > time_now(), L"An overdue check runs exactly once after saving recovers");
     settings->schedule_enabled = false;
     settings->next_run = dto_from_ticks(time_now() - TICKS_PER_MINUTE);
     coordinator_evaluate_schedule(&coordinator);
-    check(fake.checked_count == 1, L"Disabling the schedule blocks overdue work");
+    check(fake.checked_count == 2, L"Disabling the schedule blocks overdue work");
 
     SYSTEMTIME parts = { 2026, 9, 0, 11, 16, 0, 0, 0 }, local;
     DateTimeOffset now = { true, time_from_parts(&parts), 0 };
@@ -895,7 +966,28 @@ static void test_usage(void)
     http->refuse = true;
     program_defaults(program, APP_PLEX);
     provider.check_usage(provider.context, program, deadline, &usage);
-    check(usage.state == USAGE_IDLE, L"An app that is not running is not in use");
+    check(usage.state == USAGE_UNKNOWN && !providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"Connection failure is inconclusive and blocks installation");
+    http->refuse = false;
+    http->body = "{\"MediaContainer\":{}}";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"An incomplete session response cannot prove Plex is idle");
+    http->body = "{\"MediaContainer\":{\"size\":0}}";
+    provider.check_usage(provider.context, program, deadline, &usage);
+    http->body = "{\"MediaContainer\":{\"size\":1}}";
+    check(usage.state == USAGE_IDLE && !providers_install_ready(&providers, program, result) &&
+        result->state == STATE_UPDATE_AVAILABLE && wcsstr(result->message, L"streaming"),
+        L"A Plex stream started during the download defers the verified installer");
+    program->wait_while_in_use = false;
+    check(providers_install_ready(&providers, program, result), L"Explicitly disabled activity checks also skip the final check");
+    program_defaults(program, APP_PULSARR);
+    http->body = "{}";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"Missing Pulsarr workflow status blocks installation");
+    program_defaults(program, APP_SABNZBD);
+    http->body = "{\"queue\":{},\"history\":{}}";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"Incomplete SABnzbd counters do not indicate an empty queue");
 
     memset(http, 0, sizeof(*http));
     http->feed = true;
@@ -911,6 +1003,32 @@ static void test_usage(void)
         wcscmp(http->paths[0], L"/radarr/api/v3/system/status") == 0 && wcscmp(http->paths[1], L"/radarr/api/v3/update") == 0,
         L"Arr checks preserve URL base paths and recognize a newer release");
     check(http->authenticated == 2 && http->posts == 0, L"Read-only provider checks authenticate without posting an update command");
+    UpdateResult before = *result;
+    http->commands = "[{\"name\":\"MoviesSearch\",\"status\":\"started\"}]";
+#ifdef MCU_DEV
+    for (int id = 0; id < APP_COUNT; id++)
+    {
+        ProgramSettings dev;
+        program_defaults(&dev, (ApplicationId)id);
+        int requests = http->path_count;
+        provider.install(provider.context, &dev, &before, deadline, result);
+        check(result->state == STATE_NEEDS_SETUP && http->path_count == requests && !http->posts,
+            L"Development installs stop at the provider boundary for every application");
+    }
+#else
+    wchar_t lock_name[128];
+    str_fmt(lock_name, COUNTOF(lock_name), L"Local\\MCU.Tests.Provider.%lu", GetCurrentProcessId());
+    providers.install_lock_name = lock_name;
+    HANDLE active = installer_lock(lock_name);
+    int requests = http->path_count;
+    provider.install(provider.context, program, &before, deadline, result);
+    check(active && result->state == STATE_UPDATE_AVAILABLE && http->path_count == requests && !http->posts,
+        L"An active Windows installer prevents a second provider from starting an update");
+    CloseHandle(active);
+    provider.install(provider.context, program, &before, deadline, result);
+    check(result->state == STATE_UPDATE_AVAILABLE && wcsstr(result->message, L"MoviesSearch") && !http->posts,
+        L"Radarr activity is checked again after the version recheck and before posting");
+#endif
     http->installable = false;
     provider.check(provider.context, program, deadline, result);
     check(result->state == STATE_NEEDS_SETUP, L"A newer release blocked by the app is not reported as up to date");
@@ -953,6 +1071,19 @@ static void test_self_update(void)
     settings_defaults(defaults);
     check(defaults->app_update_check && !defaults->app_update_install,
         L"App update checks are on by default, automatic self-install requires opt-in");
+    defaults->app_update_install = true;
+#ifdef MCU_DEV
+    check(!self_update_is_installed_copy() && !self_update_may_install(defaults, true) && !self_update_may_install(defaults, false),
+        L"Development copies never install their own updates");
+#else
+    check(self_update_may_install(defaults, true), L"Automatic installation can begin while both options are on");
+    defaults->app_update_install = false;
+    check(!self_update_may_install(defaults, true) && self_update_may_install(defaults, false),
+        L"Disabling automatic install during download cancels automatic setup and preserves manual setup");
+    defaults->app_update_check = false;
+    defaults->app_update_install = true;
+    check(!self_update_may_install(defaults, true), L"Turning off checks also blocks the delayed automatic setup");
+#endif
     wmemset(expected, L'A', 64);
     expected[64] = 0;
     check(parse_release_text(release_json(json, sizeof(json), "v0.3.0", setup, digest, address, false), L"0.2.4", &info) == SELF_UPDATE_FOUND &&
@@ -987,6 +1118,8 @@ static void test_self_update(void)
     script.len = 0;
     self_update_installer_script(&script, L"C:\\Data\\Setup.exe", expected, true, 1);
     check(wcsstr(script.p, L"'/VERYSILENT'") && wcsstr(script.p, L"'/RELAUNCH=tray'"), L"An update started from the notification area stays hidden and reopens there");
+    check(wcsstr(script.p, L"$setup = Start-Process -PassThru") && wcsstr(script.p, L"$setup.WaitForExit()"),
+        L"The self-update helper holds the installation lock until setup exits");
     sb_free(&script);
     free(defaults);
 }
@@ -1055,8 +1188,115 @@ static void test_cleanup(void)
         L"This app's own setup logs and setup programs are cleaned up the same way");
 }
 
+static int service_attempts;
+static bool fake_restart(const wchar_t *name)
+{
+    service_attempts++;
+    return !wcscmp(name, L"pulsarr");
+}
+
+static void test_install_safety(void)
+{
+    wchar_t base[PATHN], actual[PATHN], expected[PATHN];
+    folder_local_app_data(base, PATHN);
+#ifdef MCU_DEV
+    SetEnvironmentVariableW(L"MCU_DEV_DATA", NULL);
+    path_join(expected, PATHN, base, L"MediaCenterUpdater.Dev");
+    app_data_directory(actual, PATHN);
+    check(path_same(actual, expected), L"Development settings are separate from installed settings by default");
+    SetEnvironmentVariableW(L"MCU_DEV_DATA", directory);
+    app_data_directory(actual, PATHN);
+    check(path_same(actual, directory), L"The development data directory override still works");
+#else
+    SetEnvironmentVariableW(L"MCU_DEV_DATA", directory);
+    path_join(expected, PATHN, base, L"MediaCenterUpdater");
+    app_data_directory(actual, PATHN);
+    check(path_same(actual, expected), L"Release builds ignore development data overrides");
+#endif
+    UpdateResult result;
+    Err error = { 0 };
+    result_set(&result, APP_PULSARR, STATE_ERROR, L"1.0", L"2.0", L"Version check failed.");
+    check(providers_finish_service(L"pulsarr", true, false, true, &result, &error, fake_restart) &&
+        service_attempts == 1 && result.state == STATE_ERROR && !wcscmp(result.message, L"Version check failed."),
+        L"An installer that finishes with an unverified version still restores Pulsarr and preserves the error");
+    providers_finish_service(L"pulsarr", true, true, false, &result, &error, fake_restart);
+    providers_finish_service(L"pulsarr", false, false, true, &result, &error, fake_restart);
+    check(service_attempts == 1, L"Recovery never races an active installer or starts a previously stopped service");
+    result.state = STATE_RESTART_REQUIRED;
+    check(providers_finish_service(L"pulsarr", true, false, true, &result, &error, fake_restart) &&
+        service_attempts == 2 && result.state == STATE_RESTART_REQUIRED,
+        L"A pending Windows reboot does not skip recovery of a previously running service");
+    result.state = STATE_ERROR;
+    providers_finish_service(L"unavailable", true, false, true, &result, &error, fake_restart);
+    check(service_attempts == 3 && wcsstr(result.message, L"Windows Services") && wcsstr(result.message, L"Version check failed"),
+        L"Failed service recovery reports both the recovery problem and the original error");
+
+    HANDLE token = proc_restart_token(GetCurrentProcessId());
+    TOKEN_ELEVATION elevation;
+    DWORD bytes;
+    check((!token && is_administrator()) || (token &&
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes) && !elevation.TokenIsElevated),
+        L"Restart tokens must be non-elevated, even when the parent runs as administrator");
+    if (token) CloseHandle(token);
+    check(!proc_restart_token(0) && !proc_restart(NULL, L"missing.exe", NULL, 0, NULL),
+        L"No ordinary restart token means no fallback to an administrator launch");
+
+    /* A second copy of this test holds the inherited lock until signaled. No installer is run. */
+    wchar_t exe[PATHN], guid[40], name[128], event_name[128];
+    app_exe_path(exe, PATHN);
+    new_guid_text(guid, COUNTOF(guid));
+    str_fmt(name, COUNTOF(name), L"Local\\MCU.Tests.Install.%s", guid);
+    str_fmt(event_name, COUNTOF(event_name), L"Local\\MCU.Tests.Done.%s", guid);
+    HANDLE lock = installer_lock(name), done = CreateEventW(NULL, TRUE, FALSE, event_name);
+    const wchar_t *args[] = { L"--wait-for-test", event_name };
+    DWORD code = 0;
+    check(lock && done && proc_install(lock, exe, args, 2, NULL, 25, &code) == PROC_TIMED_OUT,
+        L"A timed-out child remains alive without blocking the updater");
+    CloseHandle(lock);
+    check(!installer_lock(name), L"Other installs remain blocked after the updater drops its lock");
+    SetEvent(done);
+    for (int i = 0; i < 500; i++)
+    {
+        lock = installer_lock(name);
+        if (lock) break;
+        Sleep(10);
+    }
+    check(lock != NULL, L"An exited installer releases its lock automatically");
+    CloseHandle(lock);
+    CloseHandle(done);
+
+    char *script;
+    size_t length;
+    check(file_read_all(MCU_INSTALL_SCRIPT, 1024 * 1024, &script, &length) == FR_OK,
+        L"The packaging script is available for upgrade checks");
+    _strlwr_s(script, length + 1);
+    bool safe = !strstr(script, "deltree") && !strstr(script, "[installdelete]") && strstr(script, "curstep <> sspostinstall");
+    int deletions = 0;
+    for (char *line = strstr(script, "deletefile("); line; line = strstr(line + 1, "deletefile("))
+    {
+        static const char *const approved[] = {
+            "deletefile(app + '\\mediacenterupdater.dll');", "deletefile(app + '\\mediacenterupdater.pdb');",
+            "deletefile(app + '\\mediacenterupdater.deps.json');", "deletefile(app + '\\mediacenterupdater.runtimeconfig.json');"
+        };
+        bool known = false;
+        for (size_t i = 0; i < COUNTOF(approved); i++) if (!strncmp(line, approved[i], strlen(approved[i]))) known = true;
+        if (!known) safe = false;
+        deletions++;
+    }
+    check(safe && deletions == 4, L"Legacy upgrade cleanup only deletes named updater files after installation");
+    free(script);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 3 && !wcscmp(argv[1], L"--wait-for-test"))
+    {
+        HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
+        if (!done) return 1;
+        DWORD waited = WaitForSingleObject(done, 10000);
+        CloseHandle(done);
+        return waited == WAIT_OBJECT_0 ? 0 : 1;
+    }
     SetConsoleOutputCP(CP_UTF8);
     for (int i = 1; i < argc; i++)
     {
@@ -1082,6 +1322,7 @@ int wmain(int argc, wchar_t **argv)
     test_usage();
     test_self_update();
     test_cleanup();
+    test_install_safety();
     print(L"All %d assertions passed. No real updates were installed.", passed);
     remove_tree(directory);
     return 0;

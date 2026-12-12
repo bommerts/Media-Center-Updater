@@ -112,6 +112,7 @@ static bool is_task_not_found(const TaskResult *result)
 
 StartupState startup_state(wchar_t *error, size_t error_cap)
 {
+    if (app_is_development()) return STARTUP_OFF;
     wchar_t name[260];
     TaskResult result;
     if (!task_name(name, COUNTOF(name), error, error_cap)) return STARTUP_UNKNOWN;
@@ -179,6 +180,11 @@ static bool startup_task_xml(StrBuf *xml, wchar_t *error, size_t error_cap)
 
 bool startup_set(bool enabled, wchar_t *error, size_t error_cap)
 {
+    if (app_is_development())
+    {
+        str_copy(error, error_cap, L"Development copies cannot change the startup task.");
+        return false;
+    }
     wchar_t name[260], temporary[MAX_PATH] = L"", folder[MAX_PATH];
     TaskResult result;
     bool ran;
@@ -232,6 +238,11 @@ bool startup_set(bool enabled, wchar_t *error, size_t error_cap)
 
 bool restart_elevated(bool in_tray, wchar_t *error, size_t error_cap)
 {
+    if (app_is_development())
+    {
+        str_copy(error, error_cap, L"Development copies only check for updates.");
+        return false;
+    }
     wchar_t program[PATHN], directory[PATHN];
     SHELLEXECUTEINFOW info = { sizeof(info) };
     app_exe_path(program, COUNTOF(program));

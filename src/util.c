@@ -444,6 +444,15 @@ void folder_local_app_data(wchar_t *dst, size_t cap) { special_folder(CSIDL_LOCA
 void folder_program_data(wchar_t *dst, size_t cap) { special_folder(CSIDL_COMMON_APPDATA, dst, cap); }
 void folder_system(wchar_t *dst, size_t cap) { special_folder(CSIDL_SYSTEM, dst, cap); }
 
+bool app_is_development(void)
+{
+#ifdef MCU_DEV
+    return true;
+#else
+    return false;
+#endif
+}
+
 void app_data_directory(wchar_t *dst, size_t cap)
 {
 #ifdef MCU_DEV
@@ -454,7 +463,11 @@ void app_data_directory(wchar_t *dst, size_t cap)
 #endif
     wchar_t base[PATHN];
     folder_local_app_data(base, COUNTOF(base));
+#ifdef MCU_DEV
+    path_join(dst, cap, base, L"MediaCenterUpdater.Dev");
+#else
     path_join(dst, cap, base, L"MediaCenterUpdater");
+#endif
 }
 
 void app_exe_path(wchar_t *dst, size_t cap)
