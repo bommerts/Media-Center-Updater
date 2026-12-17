@@ -20,7 +20,7 @@ A Windows app that keeps the software on a home media server up to date. It chec
 - Minimizes to the notification area (system tray) so it can keep running in the background.
 - Light, dark, or system theme.
 
-It is a native Windows app written in C against the Windows API. The whole app is one small 64-bit program (`MediaCenterUpdater.exe`), so the target PC needs nothing else installed: no .NET, no runtime libraries.
+The app is written in x64 assembly and calls Windows directly. Everything runs from one file, `MediaCenterUpdater.exe`. There is no separate runtime to install.
 
 ## Why these apps, and why Windows only?
 
@@ -128,24 +128,24 @@ If an installer times out, the updater lets it finish. Other installations wait 
 
 ## Data
 
-Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. Activity logs rotate at about 2 MB, and crash logs rotate at 512 KB. The newest three installer logs are kept for each app and for the updater's own setup program; older ones, and any installer left behind for more than a day, are removed when the updater starts and after each install. If settings or encrypted keys cannot be read, automatic updates pause and the original file stays untouched. Review the settings, choose **Save connections**, then re-enable the schedule. The updater keeps one recovery backup in `settings.previous.json`.
+Settings, recent activity, installer logs, and crash reports are stored in `%LOCALAPPDATA%\MediaCenterUpdater` for the Windows user running the updater. **Open log folder** opens it. If settings or encrypted keys cannot be read, automatic updates pause and the original file stays untouched. Review the settings, choose **Save connections**, then re-enable the schedule. The updater keeps one recovery backup in `settings.previous.json`.
+
+The updater keeps the current activity log (up to 2 MB) and crash log (up to 512 KiB) and one previous copy of each. If a locked file prevents rotation, it skips the new entry. At startup and after each install it keeps the newest three installer logs for each app and for the updater itself, and removes installers left behind for more than a day.
 
 ## Building
 
-You need two things:
+- Install the Microsoft x64 assembler (`ml64.exe`), linker and Windows SDK from Visual Studio 2022 or later or the free [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/). Select **Desktop development with C++**. Only the tests and benchmarks use the included C compiler.
+- Install [CMake](https://cmake.org/download/) 3.21 or later.
 
-- The Microsoft C compiler for x64. It comes with Visual Studio (2022 or later) or the free [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/); in either installer, select **Desktop development with C++**.
-- [CMake](https://cmake.org/download/) 3.21 or later.
-
-Then, in PowerShell in the repo folder:
+Run this in PowerShell from the repo folder.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Publish.ps1
 ```
 
-This builds the app, runs the tests, and puts `MediaCenterUpdater.exe` in the `App` folder. That one file is the whole app; you can copy it anywhere and run it. To also build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and add `-Installer`; the installer lands in `Installer\Output`. The version number comes from `src\version.h`. `build`, `App` and `Installer\Output` are build output and aren't checked in.
+This assembles the app, runs the tests, then replaces `App\MediaCenterUpdater.exe` in one step. Other files in the folder stay untouched. Use `-SkipTests` to build without the C compiler. To build the installer in `Installer\Output`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and add `-Installer`. The app, resources and setup share the version in `src\version.h`.
 
-The source is in `src`: the update logic (`providers.c`, `coordinator.c`, `discovery.c`, `selfupdate.c`), settings (`settings.c`), and the window (`mainwindow.c`, `ui.c`). `CMakeLists.txt` also opens directly in Visual Studio or any editor that understands CMake.
+The port used a one-time compiler-assisted translation and hand-written assembly. Edit the `src\*.asm` files directly. `native.inc` defines shared layouts and Windows x64 calling conventions. `main.asm` starts the app, `mainwindow.asm` and `ui.asm` draw the window, and `coordinator.asm` and `providers.asm` handle updates. The executable links only to Windows system libraries.
 
 ### Development copy
 
@@ -159,9 +159,22 @@ The development copy in `build\dev` can run alongside an installed copy. It chec
 
 ### Tests
 
-`Tests\tests.c` covers schedule recovery, daylight-saving time, non-overlapping runs, per-program switches, encrypted settings, reading settings saved by earlier versions, cleaning up old installer logs, failure isolation, URL credentials, version comparisons, and Radarr/Sonarr container detection. It also checks for activity changes during downloads, safe restarts, service recovery, canceled self-updates and safe cleanup during upgrades. A short-lived test process verifies that timed-out installers still block other installations. The tests simulate media apps and never install real updates. `Publish.ps1` runs them on every build; add `-SkipTests` to skip them.
+`Tests\tests.c` runs the same assembly code as the app. It checks scheduling, encrypted settings, log rotation, update eligibility, activity checks, safe restarts, service recovery and self-updates. It also exercises memory operations, Unicode, malformed responses and interrupted downloads. Short-lived test processes stand in for installers. The default test run never installs updates or contacts live media apps.
 
 The test program can also look at the PC it runs on without changing anything: `tests.exe --inspect-local` checks each app for updates, `--inspect-usage` asks whether each app is busy, `--inspect-pulsarr-key` looks for Pulsarr's API key (it never prints the key), and `--inspect-self-update 0.1.0` finds, downloads and verifies this app's latest release as if version 0.1.0 were installed, without running it.
+
+### Offline benchmarks
+
+After a normal build, run these commands in an x64 Developer PowerShell window from the repo folder.
+
+```powershell
+cmake.exe --build build\release --target benchmark
+.\build\release\benchmark.exe
+```
+
+`Tests\benchmark.c` reports nanoseconds per operation as CSV. It checks each result and times only the work after warm-up. Cases cover a simulated Radarr check, a release manifest, 64 Plex sessions, XML, two version strings, five app settings and the last 30 of 9,000 activity entries. It uses temporary files and makes no network requests.
+
+For a comparison with the original C version, build commit `06e661d8` in Release mode in a separate directory. Link the same benchmark object against its `core.lib` and the Windows libraries listed in that revision's CMake file. Alternate the two runs and compare medians. These timings exclude internet delays and installer time.
 
 ## License
 
