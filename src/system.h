@@ -10,6 +10,7 @@ int proc_find(const wchar_t *name, DWORD *ids, int max_ids);
 bool proc_image_path(DWORD id, wchar_t *dst, size_t cap);
 /* Reads a process's command line directly from Windows. On success, free `*out` with free(). */
 bool proc_command_line(DWORD id, wchar_t **out);
+bool proc_wmi_command_line(DWORD id, wchar_t **out);
 /* Capture a non-elevated token for the same user and desktop session before an update. */
 HANDLE proc_restart_token(DWORD id);
 void proc_append_argument(StrBuf *command_line, const wchar_t *argument);

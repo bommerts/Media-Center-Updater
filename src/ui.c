@@ -61,6 +61,31 @@ static HBRUSH surface_brushes[SURFACE_COUNT], field_brush, stroke_brush;
 static ULONG_PTR gdiplus_token;
 static HWND tooltips;
 
+/* Only the four normal card switches share identical pixels. */
+typedef struct SwitchImage
+{
+    HDC dc;
+    HBITMAP bitmap;
+    HGDIOBJ previous;
+    int width, height;
+} SwitchImage;
+
+static SwitchImage switch_images[2][2]; /* disabled, checked */
+
+static void clear_switch_images(void)
+{
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++)
+        {
+            SwitchImage *image = &switch_images[i][j];
+            if (!image->dc) continue;
+            SelectObject(image->dc, image->previous);
+            DeleteObject(image->bitmap);
+            DeleteDC(image->dc);
+            image->dc = NULL;
+        }
+}
+
 typedef int (WINAPI *SetPreferredAppModeFn)(int mode);
 typedef BOOL (WINAPI *AllowDarkModeForWindowFn)(HWND window, BOOL allow);
 typedef void (WINAPI *FlushMenuThemesFn)(void);
@@ -111,6 +136,7 @@ void ui_init(void)
 
 void ui_shutdown(void)
 {
+    clear_switch_images();
     for (int i = 0; i < FONT_COUNT; i++) if (fonts[i]) { DeleteObject(fonts[i]); fonts[i] = NULL; }
     for (int i = 0; i < SURFACE_COUNT; i++) if (surface_brushes[i]) { DeleteObject(surface_brushes[i]); surface_brushes[i] = NULL; }
     if (field_brush) { DeleteObject(field_brush); field_brush = NULL; }
@@ -305,6 +331,13 @@ void ui_set_selected(HWND tab, bool selected)
     InvalidateRect(tab, NULL, TRUE);
 }
 
+/* The low 32 bits hold the control tags. Pack the last text measurement into
+   the unused high half, so it disappears with the label or button. */
+static void forget_measurement(HWND control, LONG_PTR data)
+{
+    if ((ULONG_PTR)data >> 32) SetWindowLongPtrW(control, GWLP_USERDATA, (LONG_PTR)(DWORD)data);
+}
+
 bool ui_set_text(HWND control, const wchar_t *text)
 {
     int length = GetWindowTextLengthW(control);
@@ -312,7 +345,11 @@ bool ui_set_text(HWND control, const wchar_t *text)
     wchar_t *current = length < (int)COUNTOF(stack) ? stack : xmalloc(((size_t)length + 2) * sizeof(wchar_t));
     GetWindowTextW(control, current, length + 1);
     bool changed = wcscmp(current, text) != 0;
-    if (changed) SetWindowTextW(control, text);
+    if (changed)
+    {
+        forget_measurement(control, GetWindowLongPtrW(control, GWLP_USERDATA));
+        SetWindowTextW(control, text);
+    }
     if (current != stack) free(current);
     return changed;
 }
@@ -324,6 +361,7 @@ void ui_add_tooltip(HWND control, const wchar_t *text)
         tooltips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, GetAncestor(control, GA_ROOT), NULL, GetModuleHandleW(NULL), NULL);
         SendMessageW(tooltips, TTM_SETMAXTIPWIDTH, 0, ui_px(340));
+        ui_theme_scrollbars(tooltips);
         SendMessageW(tooltips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
     }
     TOOLINFOW tool = { sizeof(tool) };
@@ -341,6 +379,7 @@ static BOOL CALLBACK refresh_control(HWND control, LPARAM unused)
     switch (data & TAG_MASK)
     {
     case TAG_LABEL: case TAG_BUTTON: case TAG_EDIT:
+        forget_measurement(control, data);
         SendMessageW(control, WM_SETFONT, (WPARAM)fonts[DATA_FONT(data)], FALSE);
         break;
     case TAG_COMBO:
@@ -353,52 +392,53 @@ static BOOL CALLBACK refresh_control(HWND control, LPARAM unused)
 
 void ui_refresh_controls(HWND root)
 {
+    clear_switch_images();
     EnumChildWindows(root, refresh_control, 0);
-    if (tooltips) SetWindowTheme(tooltips, theme.dark && allow_dark_mode_for_window ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    if (tooltips) ui_theme_scrollbars(tooltips);
     RedrawWindow(root, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-static wchar_t *control_text(HWND control, wchar_t *stack, size_t stack_cap, int *length)
+/* A zero constraint means a single line. For wrapped labels we cache the
+   requested width and the resulting height. Large sizes use GDI every time. */
+static SIZE measure_text(HWND control, int width)
 {
-    *length = GetWindowTextLengthW(control);
-    wchar_t *text = *length < (int)stack_cap ? stack : xmalloc(((size_t)*length + 2) * sizeof(wchar_t));
-    *length = GetWindowTextW(control, text, *length + 1);
-    return text;
-}
+    ULONG_PTR data = (ULONG_PTR)GetWindowLongPtrW(control, GWLP_USERDATA);
+    bool cacheable = (data & TAG_MASK) == TAG_LABEL || (data & TAG_MASK) == TAG_BUTTON;
+    DWORD packed = (DWORD)(data >> 32);
+    if (cacheable && packed && (packed >> 31 ? width == 0 : LOWORD(packed) == width))
+    {
+        SIZE size = { LOWORD(packed), HIWORD(packed) & 0x7fff };
+        return size;
+    }
 
-int ui_text_height(HWND control, int width)
-{
-    int length;
+    int length = GetWindowTextLengthW(control);
     wchar_t stack[512];
-    wchar_t *text = control_text(control, stack, COUNTOF(stack), &length);
-    RECT rect = { 0, 0, width > 1 ? width : 1, 0 };
-    if (length)
+    wchar_t *text = length < (int)COUNTOF(stack) ? stack : xmalloc(((size_t)length + 1) * sizeof(wchar_t));
+    length = GetWindowTextW(control, text, length + 1);
+    RECT rect = { 0, 0, width, 0 };
+    int height = 0;
+    if (length || !width)
     {
         HDC dc = GetDC(control);
         HGDIOBJ previous = SelectObject(dc, (HFONT)SendMessageW(control, WM_GETFONT, 0, 0));
-        DrawTextW(dc, text, length, &rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+        height = DrawTextW(dc, length ? text : L" ", length ? length : 1, &rect, DT_CALCRECT | DT_NOPREFIX |
+            (width ? DT_WORDBREAK | DT_EDITCONTROL : DT_SINGLELINE));
         SelectObject(dc, previous);
         ReleaseDC(control, dc);
     }
     if (text != stack) free(text);
-    return rect.bottom;
-}
-
-SIZE ui_text_size(HWND control)
-{
-    int length;
-    wchar_t stack[512];
-    wchar_t *text = control_text(control, stack, COUNTOF(stack), &length);
-    RECT rect = { 0, 0, 0, 0 };
-    HDC dc = GetDC(control);
-    HGDIOBJ previous = SelectObject(dc, (HFONT)SendMessageW(control, WM_GETFONT, 0, 0));
-    DrawTextW(dc, length ? text : L" ", length ? length : 1, &rect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, previous);
-    ReleaseDC(control, dc);
-    if (text != stack) free(text);
-    SIZE size = { length ? rect.right : 0, rect.bottom };
+    SIZE size = { width ? width : length ? rect.right : 0, rect.bottom };
+    if (cacheable && (height || (!length && width)) && size.cx >= 0 && size.cx <= UINT16_MAX &&
+        size.cy >= 0 && size.cy <= INT16_MAX)
+    {
+        packed = MAKELONG(size.cx, size.cy) | (width ? 0 : 0x80000000u);
+        SetWindowLongPtrW(control, GWLP_USERDATA, (LONG_PTR)((DWORD)data | ((ULONG_PTR)packed << 32)));
+    }
     return size;
 }
+
+int ui_text_height(HWND control, int width) { return measure_text(control, width > 1 ? width : 1).cy; }
+SIZE ui_text_size(HWND control) { return measure_text(control, 0); }
 
 /* ---- Shapes ---- */
 
@@ -623,15 +663,31 @@ static void draw_button(HWND button, HDC target, UINT state, LONG_PTR data)
     GetClientRect(button, &rect);
     int width = rect.right, height = rect.bottom;
     if (width <= 0 || height <= 0) return;
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
-    HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
-    HGDIOBJ old_font = SelectObject(dc, fonts[DATA_FONT(data)]);
     ButtonKind kind = (ButtonKind)DATA_DETAIL(data);
     bool disabled = (state & CDIS_DISABLED) || !IsWindowEnabled(button);
     bool hot = (state & CDIS_HOT) && !disabled, pressed = (state & CDIS_SELECTED) && !disabled;
     bool checked = SendMessageW(button, BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool focused = (state & CDIS_FOCUS) && !(SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    SwitchImage *image = NULL;
+    if (kind == BUTTON_SWITCH && DATA_SURFACE(data) == SURFACE_CARD && DATA_FONT(data) == FONT_BODY &&
+        !(state & (CDIS_HOT | CDIS_FOCUS | CDIS_SELECTED)) && width <= 512 && height <= 128)
+    {
+        image = &switch_images[disabled][checked];
+        if (image->dc && image->width == width && image->height == height &&
+            BitBlt(target, 0, 0, width, height, image->dc, 0, 0, SRCCOPY)) return;
+    }
+
+    HDC dc = CreateCompatibleDC(target);
+    if (!dc) return;
+    HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+    HGDIOBJ old_bitmap = bitmap ? SelectObject(dc, bitmap) : NULL;
+    if (!old_bitmap)
+    {
+        if (bitmap) DeleteObject(bitmap);
+        DeleteDC(dc);
+        return;
+    }
+    HGDIOBJ old_font = SelectObject(dc, fonts[DATA_FONT(data)]);
     COLORREF text_color = disabled ? theme.text_disabled : theme.text;
     GetWindowTextW(button, text, COUNTOF(text));
     FillRect(dc, &rect, surface_brushes[DATA_SURFACE(data)]);
@@ -715,8 +771,13 @@ static void draw_button(HWND button, HDC target, UINT state, LONG_PTR data)
             GdipDeleteGraphics(graphics);
         }
     }
-    BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+    BOOL drawn = BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old_font);
+    if (drawn && image && !image->dc && old_font)
+    {
+        *image = (SwitchImage){ dc, bitmap, old_bitmap, width, height };
+        return;
+    }
     SelectObject(dc, old_bitmap);
     DeleteObject(bitmap);
     DeleteDC(dc);

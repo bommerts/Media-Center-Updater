@@ -20,34 +20,40 @@ void providers_init(Providers *providers, HttpSendFn send, void *send_context)
 static bool is_digit(wchar_t ch) { return ch >= L'0' && ch <= L'9'; }
 static bool is_alnum(wchar_t ch) { return is_digit(ch) || (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z'); }
 
+static bool version_space(wchar_t ch) { return ch == L' ' || (ch >= L'\t' && ch <= L'\r'); }
+
 bool version_parse(const wchar_t *text, Version *out)
 {
-    wchar_t buffer[VERN * 2];
-    str_copy(buffer, COUNTOF(buffer), text);
-    str_trim(buffer);
-    const wchar_t *p = buffer;
-    while (*p == L'v') p++;
+    if (!text || !out) return false;
+    const wchar_t *p = text;
+    while (version_space(*p)) p++;
+    if (*p == L'v') p++;
     memset(out, 0, sizeof(*out));
     int parts = 0;
     for (;;)
     {
         if (!is_digit(*p)) return false;
-        int64_t value = 0;
-        for (; is_digit(*p); p++)
+        int64_t value = *p++ - L'0';
+        while (is_digit(*p))
         {
-            value = value * 10 + (*p - L'0');
+            value = value * 10 + (*p++ - L'0');
             if (value > INT_MAX) return false;
         }
         out->part[parts++] = (int)value;
-        if (*p == L'.' && parts < 4 && is_digit(p[1])) { p++; continue; }
-        break;
+        if (*p != L'.') break;
+        if (parts == 4) return false;
+        p++;
     }
     if (parts < 2) return false;
-    if (!*p) return true;
-    /* An optional build label such as "-beta.1" or "+abc123". */
-    if ((*p != L'-' && *p != L'+') || !is_alnum(p[1])) return false;
-    for (p++; *p; p++) if (!is_alnum(*p) && *p != L'.' && *p != L'-') return false;
-    return true;
+
+    /* Check the entire build label, including text beyond the display limit. */
+    if (*p == L'-' || *p == L'+')
+    {
+        if (!is_alnum(*++p)) return false;
+        do p++; while (is_alnum(*p) || *p == L'.' || *p == L'-');
+    }
+    while (version_space(*p)) p++;
+    return !*p;
 }
 
 int version_compare(const Version *a, const Version *b)
@@ -87,7 +93,13 @@ static bool require_success(int status, Err *err)
 static bool header_line(wchar_t *dst, size_t cap, const wchar_t *name, const wchar_t *value, Err *err)
 {
     if (str_has_control(value)) return err_set(err, ERR_OTHER, L"The request could not be built.");
-    str_fmt(dst, cap, L"%s: %s\r\n", name, value);
+    size_t n = wcslen(name), v = wcslen(value);
+    if (n + v + 5 > cap) return err_set(err, ERR_OTHER, L"The request could not be built.");
+    memcpy(dst, name, n * sizeof(*dst));
+    dst[n] = L':';
+    dst[n + 1] = L' ';
+    memcpy(dst + n + 2, value, v * sizeof(*dst));
+    memcpy(dst + n + 2 + v, L"\r\n", 3 * sizeof(*dst));
     return true;
 }
 
@@ -149,7 +161,8 @@ static bool arr_connection(const ProgramSettings *settings, Url *url, wchar_t *k
     str_copy(text, URLN, settings->server_url);
     size_t length = wcslen(text);
     while (length && text[length - 1] == L'/') text[--length] = 0;
-    str_cat(text, COUNTOF(text), L"/");
+    text[length] = L'/';
+    text[length + 1] = 0;
     if (!url_parse(text, url) || !url_is_http(url) || url->userinfo[0] || url->query[0] || url->fragment[0])
         return err_set(err, ERR_PROVIDER, L"Enter an HTTP or HTTPS application address without embedded credentials, a query, or a fragment.");
     str_copy(key, cap, settings->api_key);
@@ -167,17 +180,20 @@ static bool arr_connection(const ProgramSettings *settings, Url *url, wchar_t *k
 
 static bool endpoint(const Url *base, const wchar_t *relative, wchar_t *dst, size_t cap, Err *err)
 {
-    Url *resolved = xalloc(sizeof(Url));
-    bool ok = url_resolve(base, relative, resolved);
-    if (ok) url_format(resolved, dst, cap);
-    free(resolved);
-    return ok ? true : err_set(err, ERR_OTHER, L"The address could not be built.");
+    /* arr_connection already validated the base and appended a slash. The
+       only suffixes here are local API paths and numeric command IDs. */
+    size_t used = url_format(base, dst, cap);
+    size_t length = wcslen(relative);
+    if (!used || dst[used - 1] != L'/' || length >= cap - used)
+        return err_set(err, ERR_OTHER, L"The address could not be built.");
+    memcpy(dst + used, relative, (length + 1) * sizeof(*dst));
+    return true;
 }
 
 static bool check_arr(Providers *providers, const ProgramSettings *settings, UpdateResult *out, Err *err)
 {
-    wchar_t key[KEYN], address[URLN], installed[VERN], version[VERN];
-    Url *url = xalloc(sizeof(Url));
+    wchar_t key[KEYN], address[URLN];
+    Url *url = xmalloc(sizeof(Url));
     JsonDoc *status = NULL, *updates = NULL;
     Version parsed;
     bool ok = false;
@@ -191,8 +207,8 @@ static bool check_arr(Providers *providers, const ProgramSettings *settings, Upd
     if (!endpoint(url, L"api/v3/system/status", address, COUNTOF(address), err) ||
         !get_json(providers, address, key, &status, err))
         goto done;
-    str_copy(installed, COUNTOF(installed), json_text(status->root, L"version"));
-    if (!version_parse(installed, &parsed))
+    const wchar_t *installed = json_text(status->root, L"version");
+    if (wcslen(installed) >= VERN || !version_parse(installed, &parsed))
     {
         err_set(err, ERR_PROVIDER, L"The application returned an unrecognized installed version.");
         goto done;
@@ -221,9 +237,9 @@ static bool check_arr(Providers *providers, const ProgramSettings *settings, Upd
         ok = true;
         goto done;
     }
-    str_copy(version, COUNTOF(version), json_text(available, L"version"));
+    const wchar_t *version = json_text(available, L"version");
     Version latest;
-    if (!version_parse(version, &latest))
+    if (wcslen(version) >= VERN || !version_parse(version, &latest))
     {
         err_set(err, ERR_PROVIDER, L"The application returned an unrecognized version.");
         goto done;
@@ -251,7 +267,7 @@ static bool install_arr(Providers *providers, const ProgramSettings *settings, c
 {
     static const char body[] = "{\"name\":\"ApplicationUpdate\",\"installMajorUpdate\":true}";
     wchar_t key[KEYN], address[URLN], headers[KEYN + 128], relative[64];
-    Url *url = xalloc(sizeof(Url));
+    Url *url = xmalloc(sizeof(Url));
     HttpRequest request = { 0 };
     HttpResponse response = { 0 };
     JsonDoc *command = NULL;
@@ -478,7 +494,7 @@ static bool validate_download_url(ApplicationId id, const wchar_t *text, Err *er
         : id == APP_SABNZBD ? L"https://github.com/sabnzbd/sabnzbd/releases/download/"
         : id == APP_PULSARR ? L"https://github.com/jamcalli/Pulsarr/releases/download/" : NULL;
     if (!prefix) return err_set(err, ERR_PROVIDER, L"Unsupported Windows installer.");
-    Url *url = xalloc(sizeof(Url));
+    Url *url = xmalloc(sizeof(Url));
     bool parsed = url_parse(text, url);
     /* Path tricks such as "/../" could leave the publisher's folder while still matching the prefix. */
     bool ok = parsed && wcscmp(url->scheme, L"https") == 0 && !url->userinfo[0] && str_istarts(text, prefix) &&
@@ -493,7 +509,9 @@ static bool check_installer(Providers *providers, ApplicationId id, UpdateResult
     Installation *install = xalloc(sizeof(Installation));
     Pending *pending = xalloc(sizeof(Pending));
     JsonDoc *feed = NULL;
-    wchar_t version[VERN] = L"", url[URLN] = L"", digest[128] = L"", path[PATHN];
+    wchar_t path[PATHN];
+    /* The feed owns these strings until the result is copied. */
+    const wchar_t *version, *url, *digest;
     Version installed, available;
     bool ok = false;
 
@@ -568,26 +586,18 @@ static bool check_installer(Providers *providers, ApplicationId id, UpdateResult
         for (const JsonValue *item = releases->first; item && !release; item = item->next)
             if (wcscmp(json_text(item, L"build"), build) == 0) release = item;
         if (!release) NEEDS_SETUP(L"", L"Plex has no public Windows release for this installed architecture.");
-        str_copy(version, COUNTOF(version), json_text(release, L"version"));
-        str_copy(url, COUNTOF(url), json_text(release, L"url"));
-        str_copy(digest, COUNTOF(digest), json_text(release, L"checksum"));
+        version = json_string(release, L"version");
+        url = json_string(release, L"url");
+        digest = json_string(release, L"checksum");
         if (!is_hex(digest, 40))
         {
             err_set(err, ERR_PROVIDER, L"The official Plex feed did not provide a valid checksum.");
             goto done;
         }
-        if (!validate_download_url(id, url, err)) goto done;
-        /* Plex changed from the WiX bootstrapper to Inno Setup with its 1.43 series.
-           Older x86 releases remain visible for status, but are not run with guessed switches. */
-        int comparison;
-        Version target;
-        if (!compare_versions(version, install->version, &comparison, err)) goto done;
-        if (comparison > 0 && (!version_parse(version, &target) || target.part[0] < 1 || (target.part[0] == 1 && target.part[1] < 43)))
-            NEEDS_SETUP(version, L"This older Plex installer requires a manual upgrade. Current 64-bit releases are supported.");
     }
     else
     {
-        wchar_t expected[160], tag[VERN];
+        wchar_t expected[160];
         if (!get_json(providers, id == APP_SABNZBD ? L"https://api.github.com/repos/sabnzbd/sabnzbd/releases/latest"
                 : L"https://api.github.com/repos/jamcalli/Pulsarr/releases/latest", NULL, &feed, err))
             goto done;
@@ -604,10 +614,13 @@ static bool check_installer(Providers *providers, ApplicationId id, UpdateResult
             err_set(err, ERR_PROVIDER, L"The release feed did not return a stable published release.");
             goto done;
         }
-        str_copy(tag, COUNTOF(tag), json_text(feed->root, L"tag_name"));
-        const wchar_t *bare = tag;
-        while (*bare == L'v') bare++;
-        str_copy(version, COUNTOF(version), bare);
+        version = json_string(feed->root, L"tag_name");
+        while (*version == L'v') version++;
+        if (wcsnlen(version, VERN) == VERN)
+        {
+            err_set(err, ERR_PROVIDER, L"The published version is too long.");
+            goto done;
+        }
         if (id == APP_SABNZBD) str_fmt(expected, COUNTOF(expected), L"SABnzbd-%s-win-setup.exe", version);
         else str_fmt(expected, COUNTOF(expected), L"pulsarr-v%s-windows-x64-setup.exe", version);
         const JsonValue *asset = NULL;
@@ -618,22 +631,30 @@ static bool check_installer(Providers *providers, ApplicationId id, UpdateResult
             err_set(err, ERR_PROVIDER, L"The latest stable release has no supported Windows installer.");
             goto done;
         }
-        str_copy(url, COUNTOF(url), json_text(asset, L"browser_download_url"));
+        url = json_string(asset, L"browser_download_url");
         const wchar_t *published = json_text(asset, L"digest");
         if (wcsncmp(published, L"sha256:", 7) != 0 || !is_hex(published + 7, 64))
         {
             err_set(err, ERR_PROVIDER, L"The official release did not provide a SHA-256 digest. Installation was disabled.");
             goto done;
         }
-        str_copy(digest, COUNTOF(digest), published + 7);
-        if (!validate_download_url(id, url, err)) goto done;
+        digest = published + 7;
     }
-    if (!version_parse(version, &available))
+    if (wcsnlen(url, URLN) == URLN)
+    {
+        err_set(err, ERR_PROVIDER, L"The installer address is too long.");
+        goto done;
+    }
+    if (!validate_download_url(id, url, err)) goto done;
+    if (wcsnlen(version, VERN) == VERN || !version_parse(version, &available))
     {
         err_set(err, ERR_PROVIDER, L"The published version could not be compared safely.");
         goto done;
     }
     bool newer = version_compare(&available, &installed) > 0;
+    /* Plex changed installers at 1.43. Never guess switches for older versions. */
+    if (id == APP_PLEX && newer && (available.part[0] < 1 || (available.part[0] == 1 && available.part[1] < 43)))
+        NEEDS_SETUP(version, L"This older Plex installer requires a manual upgrade. Current 64-bit releases are supported.");
     result_set(out, id, newer ? STATE_UPDATE_AVAILABLE : STATE_UP_TO_DATE, install->version, version,
         newer ? L"A stable update is available from the official publisher."
             : L"The installed version is current or newer than the public release.");
@@ -654,7 +675,7 @@ done:
 static bool download(Providers *providers, ApplicationId id, const wchar_t *address, const wchar_t *file, Err *err)
 {
     if (!validate_download_url(id, address, err)) return false;
-    Url *current = xalloc(sizeof(Url)), *next = xalloc(sizeof(Url));
+    Url *current = xmalloc(sizeof(Url)), *next = xmalloc(sizeof(Url));
     wchar_t *text = xalloc(sizeof(wchar_t) * URLN);
     ULONGLONG deadline = GetTickCount64() + 10 * 60 * 1000;
     bool ok = false, finished = false;
@@ -678,13 +699,10 @@ static bool download(Providers *providers, ApplicationId id, const wchar_t *addr
             if (!response.location[0]) err_set(err, ERR_PROVIDER, L"The download redirect had no destination.");
             else if (!url_parse(text, current) || !url_resolve(current, response.location, next) ||
                 wcscmp(next->scheme, L"https") != 0 || next->userinfo[0] ||
-                !(wcscmp(next->host, L"downloads.plex.tv") == 0 || str_iends(next->host, L".githubusercontent.com")))
+                !(wcscmp(next->host, L"downloads.plex.tv") == 0 || str_iends(next->host, L".githubusercontent.com")) ||
+                !url_format(next, text, URLN))
                 err_set(err, ERR_PROVIDER, L"The publisher redirected the download to an unsupported destination.");
-            else
-            {
-                url_format(next, text, URLN);
-                finished = false;
-            }
+            else finished = false;
         }
         else ok = require_success(response.status, err);
         if (status == HTTP_OK) http_response_free(&response);
@@ -730,7 +748,7 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
     HANDLE *restart_token, Err *err)
 {
     DWORD ids[2];
-    wchar_t path[PATHN], system[PATHN], powershell[PATHN], script[256];
+    wchar_t path[PATHN];
     *arguments = NULL;
     *count = 0;
     int matches = proc_find(name, ids, COUNTOF(ids));
@@ -750,78 +768,30 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
         return err_set(err, ERR_PROVIDER, L"The app cannot be restarted as a standard user in this Windows session. Close it before updating.");
     }
 
-    /* Preserve command-line configuration such as SABnzbd's custom data-file argument.
-       Read directly from Windows first; fall back to PowerShell only if that call is unavailable. */
-    const wchar_t *preserve_failed = L"The running application's launch options could not be preserved. Close it before updating.";
-    wchar_t *native_line = NULL;
-    wchar_t *output = NULL;
-    JsonDoc *doc = NULL;
-    const wchar_t *line = L"";
-    bool ok = false;
-    bool parsed_ok = true;
-
-    if (proc_command_line(ids[0], &native_line))
-        line = native_line;
-    else
+    /* Preserve command-line configuration such as SABnzbd's custom data-file argument. */
+    wchar_t *line = NULL;
+    if ((!proc_command_line(ids[0], &line) && !proc_wmi_command_line(ids[0], &line)) || str_blank(line))
     {
-        /* The only variable in this script is a process ID obtained from Windows. */
-        str_fmt(script, COUNTOF(script), L"$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%lu'; if($p){ $p.CommandLine | ConvertTo-Json -Compress }", ids[0]);
-        folder_system(system, COUNTOF(system));
-        path_join(powershell, COUNTOF(powershell), system, L"WindowsPowerShell\\v1.0\\powershell.exe");
-        const wchar_t *shell_arguments[] = { L"-NoLogo", L"-NoProfile", L"-NonInteractive", L"-Command", script };
-        ProcResult result;
-        ProcStatus status = proc_run(powershell, shell_arguments, COUNTOF(shell_arguments), 20000, true, true, &result);
-        if (status == PROC_TIMED_OUT) { free(result.output); return err_set(err, ERR_PROVIDER, L"A required Windows operation timed out."); }
-        if (status != PROC_OK) { free(result.output); return err_set(err, ERR_OTHER, L"Windows could not start the required process."); }
-        if (result.exit_code == 0)
-        {
-            /* PowerShell writes redirected output in the console's code page. */
-            int needed = MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, NULL, 0);
-            output = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
-            MultiByteToWideChar(CP_OEMCP, 0, result.output, (int)result.output_length, output, needed);
-            str_trim(output);
-            doc = json_parse(output);
-            if (!doc && output[0])
-            {
-                err_set(err, ERR_OTHER, L"The launch options were not understood.");
-                parsed_ok = false;
-            }
-        }
-        free(result.output);
-        if (doc && doc->root->kind == JSON_STRING) line = doc->root->text;
+        free(line);
+        return err_set(err, ERR_PROVIDER, L"The running application's launch options could not be preserved. Close it before updating.");
     }
-
-    if (parsed_ok)
+    int total = 0;
+    wchar_t **split = proc_split_command_line(line, &total);
+    free(line);
+    if (!split) return err_set(err, ERR_PROVIDER, L"The application's launch options could not be read.");
+    for (int i = 1; i < total; i++)
     {
-        if (str_blank(line)) err_set(err, ERR_PROVIDER, L"%s", preserve_failed);
-        else
+        bool option = wcscmp(split[i], L"-f") == 0 || wcscmp(split[i], L"--config-file") == 0;
+        if ((option && (i + 1 >= total || !path_is_absolute(split[i + 1]))) ||
+            (wcsncmp(split[i], L"--config-file=", 14) == 0 && !path_is_absolute(split[i] + 14)))
         {
-            int total = 0;
-            wchar_t **split = proc_split_command_line(line, &total);
-            if (!split) err_set(err, ERR_PROVIDER, L"The application's launch options could not be read.");
-            else
-            {
-                ok = true;
-                for (int i = 1; i < total && ok; i++)
-                {
-                    bool option = wcscmp(split[i], L"-f") == 0 || wcscmp(split[i], L"--config-file") == 0;
-                    if ((option && (i + 1 >= total || !path_is_absolute(split[i + 1]))) ||
-                        (wcsncmp(split[i], L"--config-file=", 14) == 0 && !path_is_absolute(split[i] + 14)))
-                        ok = err_set(err, ERR_PROVIDER, L"The application uses a relative configuration path. Close it before updating so its settings are not changed by a restart.");
-                }
-                if (ok)
-                {
-                    *arguments = split;
-                    *count = total;
-                }
-                else LocalFree(split);
-            }
+            LocalFree(split);
+            return err_set(err, ERR_PROVIDER, L"The application uses a relative configuration path. Close it before updating so its settings are not changed by a restart.");
         }
     }
-    json_free(doc);
-    free(output);
-    free(native_line);
-    return ok;
+    *arguments = split;
+    *count = total;
+    return true;
 }
 
 void providers_prune_downloads(const wchar_t *data_directory)
@@ -884,8 +854,14 @@ static bool install_windows(Providers *providers, const ProgramSettings *setting
     *out = *update;
 
 #define FINISH(new_state, installed, text) \
-    do { out->state = new_state; if (installed) str_copy(out->installed_version, COUNTOF(out->installed_version), installed); \
-        str_copy(out->message, COUNTOF(out->message), text); ok = true; goto done; } while (0)
+    do { \
+        const wchar_t *reported_version = (installed); \
+        out->state = (new_state); \
+        if (reported_version) str_copy(out->installed_version, COUNTOF(out->installed_version), reported_version); \
+        str_copy(out->message, COUNTOF(out->message), (text)); \
+        ok = true; \
+        goto done; \
+    } while (0)
 
     int found = find_installation(id, install, err);
     if (found < 0) goto done;
@@ -1361,7 +1337,7 @@ static bool check_arr_usage(Providers *providers, const ProgramSettings *setting
           L"ApplicationUpdateCheck", L"ImportListSync", L"CleanUpRecycleBin", L"Backup" };
     const wchar_t *name = app_name(settings->id);
     wchar_t key[KEYN], address[URLN];
-    Url *url = xalloc(sizeof(Url));
+    Url *url = xmalloc(sizeof(Url));
     JsonDoc *commands = NULL;
     bool ok = false;
     if (!arr_connection(settings, url, key, COUNTOF(key), err)) goto done;

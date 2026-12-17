@@ -16,6 +16,7 @@ endif()
 # A development build asks for no administrator rights and keeps its settings and single-instance
 # lock apart from an installed copy. See README.md.
 option(MCU_DEV "Build a development copy that runs without administrator rights" OFF)
+option(BUILD_TESTING "Build tests and offline benchmarks" ON)
 
 add_compile_options(/W4 /utf-8 /Gw /Gy /wd4100 /wd4204 /wd4221)
 add_compile_definitions(UNICODE _UNICODE)
@@ -36,7 +37,7 @@ add_library(core STATIC
     src/discovery.c
     src/providers.c
     src/selfupdate.c)
-target_link_libraries(core PUBLIC winhttp crypt32 bcrypt wintrust shell32 advapi32 user32)
+target_link_libraries(core PUBLIC winhttp crypt32 bcrypt wintrust shell32 advapi32 user32 ole32 oleaut32 wbemuuid)
 
 add_executable(MediaCenterUpdater WIN32
     src/main.c
@@ -45,10 +46,17 @@ add_executable(MediaCenterUpdater WIN32
     src/integration.c
     src/app.rc)
 target_include_directories(MediaCenterUpdater PRIVATE src ${CMAKE_SOURCE_DIR})
-target_link_libraries(MediaCenterUpdater PRIVATE core comctl32 uxtheme dwmapi gdiplus gdi32)
+target_link_libraries(MediaCenterUpdater PRIVATE core comctl32 uxtheme dwmapi gdiplus gdi32 taskschd)
 # The manifest is compiled in from src/app.rc, so the linker must not add its own.
 target_link_options(MediaCenterUpdater PRIVATE /MANIFEST:NO $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
 
-add_executable(tests Tests/tests.c)
-target_compile_definitions(tests PRIVATE MCU_INSTALL_SCRIPT=L"${CMAKE_SOURCE_DIR}/Installer/MediaCenterUpdater.iss")
-target_link_libraries(tests PRIVATE core)
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(tests Tests/tests.c)
+    target_compile_definitions(tests PRIVATE MCU_INSTALL_SCRIPT=L"${CMAKE_SOURCE_DIR}/Installer/MediaCenterUpdater.iss")
+    target_link_libraries(tests PRIVATE core ws2_32)
+    add_test(NAME updater COMMAND tests)
+
+    add_executable(benchmark EXCLUDE_FROM_ALL Tests/benchmark.c)
+    target_link_libraries(benchmark PRIVATE core)
+endif()

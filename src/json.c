@@ -1,11 +1,14 @@
 #include "json.h"
+#include <intrin.h>
 
-typedef struct Parser { const wchar_t *p; Arena *arena; int depth; bool failed; } Parser;
+enum { MAX_INPUT = 32 * 1024 * 1024, MAX_NODES = 524288, MAX_DEPTH = 64 };
+typedef struct Parser { wchar_t *p; Arena *arena; int depth, nodes; } Parser;
 
 static JsonValue *parse_value(Parser *parser);
 
 static void skip_space(Parser *parser)
 {
+    if (*parser->p > L' ') return;
     while (*parser->p == L' ' || *parser->p == L'\t' || *parser->p == L'\n' || *parser->p == L'\r') parser->p++;
 }
 
@@ -17,84 +20,115 @@ static int hex_digit(wchar_t ch)
     return -1;
 }
 
+static unsigned read_escape(const wchar_t *p)
+{
+    unsigned value = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        int digit = hex_digit(p[i]);
+        if (digit < 0) return 0;
+        value = value * 16 + digit;
+    }
+    return value;
+}
+
+/* Scan ordinary characters eight at a time. Each input has eight final
+   zero words, so even a missing closing quote stays inside the buffer. */
 static const wchar_t *parse_string(Parser *parser)
 {
-    const wchar_t *p = parser->p + 1, *end = p;
-    while (*end && *end != L'"') { if (*end == L'\\' && end[1]) end++; end++; }
-    if (*end != L'"') { parser->failed = true; return NULL; }
-    wchar_t *out = arena_alloc(parser->arena, ((size_t)(end - p) + 1) * sizeof(wchar_t));
-    size_t n = 0;
-    while (p < end)
+    wchar_t *start = parser->p + 1, *p = start;
+    for (;;)
+    {
+        __m128i block = _mm_loadu_si128((const __m128i *)p);
+        __m128i stops = _mm_or_si128(_mm_cmpeq_epi16(block, _mm_set1_epi16('"')),
+            _mm_cmpeq_epi16(block, _mm_set1_epi16('\\')));
+        __m128i low = _mm_subs_epu16(block, _mm_set1_epi16(31));
+        unsigned long bit;
+        if (_BitScanForward(&bit, _mm_movemask_epi8(_mm_or_si128(stops, _mm_cmpeq_epi16(low, _mm_setzero_si128())))))
+        {
+            p += bit / 2;
+            break;
+        }
+        p += 8;
+    }
+
+    /* Escapes can only shorten the string. Decode in the document's own copy. */
+    wchar_t *out = p;
+    while (*p != L'"')
     {
         wchar_t ch = *p++;
-        if (ch < 0x20) { parser->failed = true; return NULL; }
-        if (ch != L'\\') { out[n++] = ch; continue; }
+        if (ch < 0x20) return NULL;
+        if (ch != L'\\') { *out++ = ch; continue; }
         ch = *p++;
         switch (ch)
         {
-        case L'"': case L'\\': case L'/': out[n++] = ch; break;
-        case L'b': out[n++] = L'\b'; break;
-        case L'f': out[n++] = L'\f'; break;
-        case L'n': out[n++] = L'\n'; break;
-        case L'r': out[n++] = L'\r'; break;
-        case L't': out[n++] = L'\t'; break;
+        case L'"': case L'\\': case L'/': *out++ = ch; break;
+        case L'b': *out++ = L'\b'; break;
+        case L'f': *out++ = L'\f'; break;
+        case L'n': *out++ = L'\n'; break;
+        case L'r': *out++ = L'\r'; break;
+        case L't': *out++ = L'\t'; break;
         case L'u':
         {
-            int code = 0;
-            for (int i = 0; i < 4; i++)
-            {
-                int digit = p + i < end ? hex_digit(p[i]) : -1;
-                if (digit < 0) { parser->failed = true; return NULL; }
-                code = code * 16 + digit;
-            }
+            unsigned code = read_escape(p);
+            if (!code || (code >= 0xdc00 && code <= 0xdfff)) return NULL;
             p += 4;
-            out[n++] = (wchar_t)code;
+            if (code >= 0xd800 && code <= 0xdbff)
+            {
+                if (p[0] != L'\\' || p[1] != L'u') return NULL;
+                *out++ = (wchar_t)code;
+                code = read_escape(p + 2);
+                if (code < 0xdc00 || code > 0xdfff) return NULL;
+                p += 6;
+            }
+            *out++ = (wchar_t)code;
             break;
         }
-        default: parser->failed = true; return NULL;
+        default: return NULL;
         }
     }
-    out[n] = 0;
-    parser->p = end + 1;
-    return out;
+    *out = 0;
+    parser->p = p + 1;
+    return start;
 }
 
 static bool is_digit(wchar_t ch) { return ch >= L'0' && ch <= L'9'; }
 
+/* Shift each digit into the consumed separator (or the root's reserved
+   prefix) as we read it, leaving the next delimiter intact. */
+static inline wchar_t *take_unit(wchar_t *p)
+{
+    p[-1] = *p;
+    return p + 1;
+}
+
 static const wchar_t *parse_number(Parser *parser)
 {
-    const wchar_t *start = parser->p, *p = start;
-    if (*p == L'-') p++;
-    if (*p == L'0') p++;
-    else if (is_digit(*p)) while (is_digit(*p)) p++;
-    else { parser->failed = true; return NULL; }
+    wchar_t *p = parser->p;
+    wchar_t *out = p - 1;
+    if (*p == L'-') p = take_unit(p);
+    if (*p == L'0') p = take_unit(p);
+    else
+    {
+        if (!is_digit(*p)) return NULL;
+        do { p = take_unit(p); } while (is_digit(*p));
+    }
     if (*p == L'.')
     {
-        p++;
-        if (!is_digit(*p)) { parser->failed = true; return NULL; }
-        while (is_digit(*p)) p++;
+        p = take_unit(p);
+        if (!is_digit(*p)) return NULL;
+        do { p = take_unit(p); } while (is_digit(*p));
     }
     if (*p == L'e' || *p == L'E')
     {
-        p++;
-        if (*p == L'+' || *p == L'-') p++;
-        if (!is_digit(*p)) { parser->failed = true; return NULL; }
-        while (is_digit(*p)) p++;
+        p = take_unit(p);
+        if (*p == L'+' || *p == L'-') p = take_unit(p);
+        if (!is_digit(*p)) return NULL;
+        do { p = take_unit(p); } while (is_digit(*p));
     }
-    size_t length = (size_t)(p - start);
-    wchar_t *out = arena_alloc(parser->arena, (length + 1) * sizeof(wchar_t));
-    memcpy(out, start, length * sizeof(wchar_t));
-    out[length] = 0;
+    p[-1] = 0;
     parser->p = p;
     return out;
-}
-
-static bool literal(Parser *parser, const wchar_t *word)
-{
-    size_t n = wcslen(word);
-    if (wcsncmp(parser->p, word, n) != 0) return false;
-    parser->p += n;
-    return true;
 }
 
 static JsonValue *parse_container(Parser *parser, JsonValue *value, bool object)
@@ -107,14 +141,14 @@ static JsonValue *parse_container(Parser *parser, JsonValue *value, bool object)
     for (;;)
     {
         const wchar_t *name = NULL;
-        skip_space(parser);
         if (object)
         {
-            if (*parser->p != L'"') { parser->failed = true; return NULL; }
-            name = parse_string(parser);
-            if (parser->failed) return NULL;
             skip_space(parser);
-            if (*parser->p++ != L':') { parser->failed = true; return NULL; }
+            if (*parser->p != L'"') return NULL;
+            name = parse_string(parser);
+            if (!name) return NULL;
+            skip_space(parser);
+            if (*parser->p++ != L':') return NULL;
         }
         JsonValue *child = parse_value(parser);
         if (!child) return NULL;
@@ -125,7 +159,6 @@ static JsonValue *parse_container(Parser *parser, JsonValue *value, bool object)
         skip_space(parser);
         if (*parser->p == L',') { parser->p++; continue; }
         if (*parser->p == close) { parser->p++; return value; }
-        parser->failed = true;
         return NULL;
     }
 }
@@ -133,8 +166,8 @@ static JsonValue *parse_container(Parser *parser, JsonValue *value, bool object)
 static JsonValue *parse_value(Parser *parser)
 {
     skip_space(parser);
-    if (++parser->depth > 64) { parser->failed = true; return NULL; }
-    JsonValue *value = arena_alloc(parser->arena, sizeof(JsonValue));
+    if (++parser->depth > MAX_DEPTH || ++parser->nodes > MAX_NODES) return NULL;
+    JsonValue *value = arena_alloc(parser->arena, sizeof(*value));
     memset(value, 0, sizeof(*value));
     wchar_t ch = *parser->p;
     if (ch == L'{' || ch == L'[')
@@ -146,28 +179,55 @@ static JsonValue *parse_value(Parser *parser)
     {
         value->kind = JSON_STRING;
         value->text = parse_string(parser);
+        if (!value->text) return NULL;
     }
     else if (ch == L'-' || is_digit(ch))
     {
         value->kind = JSON_NUMBER;
         value->text = parse_number(parser);
+        if (!value->text) return NULL;
     }
-    else if (literal(parser, L"true")) value->kind = JSON_TRUE;
-    else if (literal(parser, L"false")) value->kind = JSON_FALSE;
-    else if (literal(parser, L"null")) value->kind = JSON_NULL;
-    else parser->failed = true;
+    /* The trailing padding covers even a truncated keyword. */
+    else if (ch == L't' && !memcmp(parser->p, L"true", 4 * sizeof(wchar_t)))
+    {
+        value->kind = JSON_TRUE;
+        parser->p += 4;
+    }
+    else if (ch == L'f' && !memcmp(parser->p, L"false", 5 * sizeof(wchar_t)))
+    {
+        value->kind = JSON_FALSE;
+        parser->p += 5;
+    }
+    else if (ch == L'n' && !memcmp(parser->p, L"null", 4 * sizeof(wchar_t)))
+    {
+        value->kind = JSON_NULL;
+        parser->p += 4;
+    }
+    else return NULL;
     parser->depth--;
-    return parser->failed ? NULL : value;
+    return value;
 }
 
-JsonDoc *json_parse(const wchar_t *text)
+/* Place the document, input and first nodes in the same allocation. */
+static JsonDoc *parse_document(const char *bytes, const wchar_t *wide, size_t length)
 {
-    JsonDoc *doc = xalloc(sizeof(JsonDoc));
-    Parser parser = { text, &doc->arena, 0, false };
+    if (!length || length > MAX_INPUT) return NULL;
+    Arena arena = { 0 };
+    /* Reserve a full vector on both sides. The prefix keeps the text aligned
+       and leaves space for a root number to move one character to the left. */
+    enum { PADDING = 8 };
+    JsonDoc *doc = arena_alloc(&arena, sizeof(*doc) + (length + 2 * PADDING) * sizeof(wchar_t));
+    doc->arena = arena;
+    wchar_t *input = (wchar_t *)(doc + 1) + PADDING;
+    if (bytes) length = decode_utf8_strict(bytes, length, input);
+    else memcpy(input, wide, length * sizeof(*wide));
+    if (!length) { json_free(doc); return NULL; }
+    memset(input + length, 0, PADDING * sizeof(*input));
+    Parser parser = { input, &doc->arena };
     if (*parser.p == 0xFEFF) parser.p++;
     doc->root = parse_value(&parser);
     if (doc->root) skip_space(&parser);
-    if (!doc->root || parser.failed || *parser.p)
+    if (!doc->root || *parser.p)
     {
         json_free(doc);
         return NULL;
@@ -175,30 +235,29 @@ JsonDoc *json_parse(const wchar_t *text)
     return doc;
 }
 
+JsonDoc *json_parse(const wchar_t *text)
+{
+    size_t length = text ? wcsnlen(text, MAX_INPUT + 1) : 0;
+    if (length > MAX_INPUT || !valid_utf16(text, length)) return NULL;
+    return parse_document(NULL, text, length);
+}
+
 JsonDoc *json_parse_utf8(const char *data, size_t length)
 {
-    if (!data || length > 0x7FFFFFF0) return NULL;
-    /* An embedded NUL would cut the text short and hide whatever follows it. */
-    if (length && memchr(data, 0, length)) return NULL;
-    wchar_t *wide = utf8_to_wide(data, (int)length);
-    JsonDoc *doc = json_parse(wide);
-    free(wide);
-    return doc;
+    return data ? parse_document(data, NULL, length) : NULL;
 }
 
 void json_free(JsonDoc *doc)
 {
-    if (!doc) return;
-    arena_free(&doc->arena);
-    free(doc);
+    if (doc) arena_free(&doc->arena);
 }
 
 const JsonValue *json_get(const JsonValue *object, const wchar_t *name)
 {
-    if (!object || object->kind != JSON_OBJECT) return NULL;
+    if (!object || !name || object->kind != JSON_OBJECT) return NULL;
     const JsonValue *found = NULL;
     for (const JsonValue *child = object->first; child; child = child->next)
-        if (child->name && wcscmp(child->name, name) == 0) found = child;   /* the last duplicate wins */
+        if (child->name && child->name[0] == name[0] && !wcscmp(child->name, name)) found = child; /* last wins */
     return found;
 }
 

@@ -1,5 +1,6 @@
 /* Verification for the update logic. Uses simulated providers and HTTP responses and never installs real updates.
    Run without arguments for the test suite, or with one of the --inspect options to look at this PC (read-only). */
+#include <winsock2.h>
 #include "../src/coordinator.h"
 #include "../src/discovery.h"
 #include "../src/providers.h"
@@ -81,12 +82,18 @@ static void remove_tree(const wchar_t *path)
             wchar_t child[PATHN];
             if (!wcscmp(found.cFileName, L".") || !wcscmp(found.cFileName, L"..")) continue;
             path_join(child, COUNTOF(child), path, found.cFileName);
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(child);
             else DeleteFileW(child);
         } while (FindNextFileW(search, &found));
         FindClose(search);
     }
     RemoveDirectoryW(path);
+}
+
+static void remove_fixtures(void)
+{
+    remove_tree(directory);
 }
 
 /* ---- A provider that records what it was asked to do ---- */
@@ -452,6 +459,358 @@ static SelfUpdateCheck parse_release_text(const char *json, const wchar_t *curre
     return result;
 }
 
+static void test_input_boundaries(void)
+{
+    const char embedded[] = "{\"a\":1}\0{\"a\":2}";
+    check(!json_parse_utf8(embedded, sizeof(embedded) - 1) && !json_parse_utf8("\"\xc0\x81\"", 4) &&
+        !json_parse(L"{\"Name\\u0000suffix\":true}") && !json_parse(L"\"value\\u0000suffix\""),
+        L"Invalid UTF-8 and embedded zeros cannot hide part of an update or setting");
+    check(!json_parse(L"\"unfinished\\") && !json_parse(L"\"\\u0a\"") && !json_parse(L"\"line\nbreak\"") &&
+        !json_parse(L"\"\\uD800\"") && !json_parse(L"\"\\uDC00\"") && !json_parse(L"\"\\uD800\\u0061\""),
+        L"Truncated strings, raw controls and incomplete Unicode pairs are rejected");
+    const char data[] = "\xef\xbb\xbf{\"title\":\"first\",\"title\":\"1234567890123456"
+        "abc\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00E9\\ud83d\\ude00\",\"status\":\"日本語\"}";
+    JsonDoc *doc = json_parse_utf8(data, sizeof(data) - 1);
+    check(doc && !wcscmp(json_string(doc->root, L"title"), L"1234567890123456abc\"\\/\b\f\n\r\té\U0001f600") &&
+        !wcscmp(json_string(doc->root, L"status"), L"日本語"),
+        L"Escaped pairs, literal Unicode and the last duplicate key survive in-place decoding");
+    json_free(doc);
+
+    wchar_t nested[131];
+    wmemset(nested, '[', 65);
+    wmemset(nested + 65, ']', 65);
+    nested[130] = 0;
+    check(!json_parse(nested), L"JSON nesting is limited to 64 levels");
+    nested[129] = 0;
+    doc = json_parse(nested + 1);
+    check(doc != NULL, L"Exactly 64 nested arrays are accepted");
+    json_free(doc);
+
+    doc = json_parse(L"[-0,1,2.50e-3,{\"n\":-2147483648,\"\":12,\"b\":false},null]");
+    const JsonValue *first = doc ? doc->root->first : NULL;
+    const JsonValue *group = first && first->next && first->next->next ? first->next->next->next : NULL;
+    int integer = 0;
+    check(group && !wcscmp(first->text, L"-0") && !wcscmp(first->next->text, L"1") &&
+        !wcscmp(first->next->next->text, L"2.50e-3") && json_int(json_get(group, L"n"), &integer) &&
+        integer == INT_MIN && !wcscmp(json_text(group, L""), L"12") &&
+        json_get(group, L"b") && json_get(group, L"b")->kind == JSON_FALSE &&
+        group->next && group->next->kind == JSON_NULL,
+        L"Adjacent JSON numbers keep their exact spelling and preserve surrounding tokens");
+    json_free(doc);
+    doc = json_parse(L"123.4E+5");
+    check(doc && !wcscmp(doc->root->text, L"123.4E+5") && !json_int(doc->root, &integer) &&
+        !json_parse(L"[-]") && !json_parse(L"1.") && !json_parse(L"[1e+]") && !json_parse(L"[01]") &&
+        !json_parse(L"[1,]") && !json_parse(L"false true"), L"Root numbers and invalid JSON delimiters are handled safely");
+    json_free(doc);
+
+    static const wchar_t xml[] = L"\xFEFF<r>ok &#x1f600; &amp; é</r>";
+    XmlDoc *tree = xml_parse((const char *)xml, sizeof(xml) - 2);
+    check(tree && !wcscmp(tree->root->text, L"ok \U0001f600 & é"), L"UTF-16 XML accepts valid numbers, entities and text");
+    xml_free(tree);
+    static const wchar_t unpaired[] = { 0xfeff, '<', 'r', '>', 0xd800, '<', '/', 'r', '>' };
+    check(!xml_parse((const char *)xml, sizeof(xml) - 1) && !xml_parse((const char *)unpaired, sizeof(unpaired)) &&
+        !xml_parse("<r/>\0x", 6) && !xml_parse_text(L"<r>&#xD800;</r>"),
+        L"XML rejects odd byte counts, incomplete character pairs and hidden trailing data");
+
+    tree = xml_parse_text(L"<r>a<one>&amp;<inner>b</inner><![CDATA[<c>]]></one>d<two/>e</r>");
+    const XmlNode *one = tree ? tree->root->first : NULL;
+    check(one && one->first && one->next && !wcscmp(tree->root->text, L"a&b<c>de") &&
+        !wcscmp(one->text, L"&b<c>") && !wcscmp(one->first->text, L"b") && !*one->next->text,
+        L"Mixed XML content preserves each element's own range of decoded text");
+    xml_free(tree);
+    check(!json_parse(L"fals") && !json_parse(L"{\"a\":nu") && !json_parse(L"[true,tru") &&
+        !json_parse(L"\"1234567812345678") && !json_parse(L"\"1234567812345678\\uD800\\uD"),
+        L"Truncated keywords, escaped pairs and full blocks of text fail cleanly");
+
+    Url url;
+    static const wchar_t canonical[] = L"https://[::1]:8443/site?x=1#part";
+    wchar_t address[COUNTOF(canonical)];
+    check(url_parse(L"HTTPS://[::1]:8443/site?x=1#part", &url) &&
+        url_format(&url, address, COUNTOF(address)) == COUNTOF(address) - 1 && !wcscmp(address, canonical) &&
+        !url_format(&url, address, COUNTOF(address) - 1) && !address[0],
+        L"URL formatting preserves the address and rejects a short buffer without leaving a partial URL");
+    check(url_parse(L"https://user@host:443/path?x", &url) && url.userinfo[0] && url_parse(L"http://Host", &url) &&
+        !url.userinfo[0] && !url.query[0] && !url.fragment[0] && url.port == 80 &&
+        url_format(&url, address, COUNTOF(address)) && !wcscmp(address, L"http://host/"),
+        L"Parsing a second URL resets optional fields and supplies default ports and paths");
+    wchar_t escaped[8];
+    url_escape_data(L"a b", escaped, 6);
+    check(!wcscmp(escaped, L"a%20b"), L"URL escaping uses all the available output space");
+    url_escape_data(L"a b", escaped, 4);
+    check(!wcscmp(escaped, L"a"), L"A truncated URL never ends in a partial escape");
+    DateTimeOffset when;
+    check(dto_parse(L"2026-01-01T00:00:00+14:00", &when) && !dto_parse(L"2026-01-01T00:00:00-14:01", &when),
+        L"Time zone offsets stop at fourteen hours");
+    Version version;
+    wchar_t long_tag[300] = L"1.2-";
+    wmemset(long_tag + 4, 'a', 294);
+    long_tag[298] = L'/';
+    check(!version_parse(long_tag, &version) && !version_parse(L"1.2147483648", &version) &&
+        version_parse(L"v1.2147483647+release.1", &version) && version.part[1] == INT_MAX,
+        L"Version parsing checks the whole tag and detects numeric overflow");
+
+    SettingsStore store;
+    make_store(&store, L"limits");
+    wchar_t path[PATHN];
+    path_join(path, PATHN, store.data_directory, L"settings.json");
+    write_text(path, "{\"ScheduleEnabled\":true,\"Theme\":\"This value cannot fit in the theme field\"}");
+    AppSettings settings;
+    store_load(&store, &settings);
+    check(store.load_warning[0] && !settings.schedule_enabled && file_exists(path),
+        L"Overlong settings preserve the original file and keep the schedule off");
+    ActivityEntry entry;
+    check(store_read_recent_activity(&store, &entry, -1) == 0 && store_read_recent_activity(&store, NULL, 1) == 0,
+        L"An empty activity destination never returns a negative count");
+    store_destroy(&store);
+}
+
+
+static void test_activity_order(void)
+{
+    SettingsStore history;
+    make_store(&history, L"activity-order");
+    wchar_t path[PATHN];
+    path_join(path, PATHN, history.data_directory, L"activity.jsonl");
+
+    /* The first ten lines are outside the history window even though their
+       timestamps are newer. Vary the order, repeat timestamps, omit the last LF. */
+    FILE *file = NULL;
+    check(!_wfopen_s(&file, path, L"wb") && file, L"The activity ordering fixture opens");
+    for (int i = 0; i < 110; i++)
+    {
+        if (i == 16) fputs("broken\n", file);
+        else if (i == 67) fputs("\n", file);
+        else fprintf(file, "{\"Time\":\"2026-11-%02dT00:00:%02dZ\",\"Message\":\"row-%d\",\"IsError\":%s}%s",
+            i < 10 ? 2 : 1, i * 37 % 60, i, i % 2 ? "true" : "false", i == 109 ? "" : "\n");
+    }
+    check(fclose(file) == 0, L"The activity fixture closes without a final newline");
+
+    ActivityEntry *rows = xalloc(101 * sizeof(*rows));
+    static const int limits[] = { 1, 4, 30, 100, 101 };
+    bool ok = true;
+    for (size_t test = 0; test < COUNTOF(limits) && ok; test++)
+    {
+        int limit = limits[test], expected = limit < 98 ? limit : 98;
+        memset(rows, 0, 101 * sizeof(*rows));
+        rows[expected].message[0] = L'!';
+        ok = store_read_recent_activity(&history, rows, limit) == expected && rows[expected].message[0] == L'!';
+        int slot = 0;
+        for (int second = 59; second >= 0 && ok && slot < expected; second--)
+            for (int i = 109; i >= 10 && ok && slot < expected; i--)
+            {
+                if (i == 16 || i == 67 || i * 37 % 60 != second) continue;
+                wchar_t message[32];
+                swprintf_s(message, COUNTOF(message), L"row-%d", i);
+                ok = !wcscmp(rows[slot].message, message) && rows[slot].is_error == (i % 2 != 0);
+                slot++;
+            }
+        ok = ok && slot == expected;
+    }
+    check(ok, L"Only the last 100 lines compete for the requested rows, with stable ties and damaged lines skipped");
+
+    check(!_wfopen_s(&file, path, L"wb") && file, L"The wide activity fixture opens");
+    for (int i = 0; i < 125; i++)
+        fprintf(file, "{\"Time\":\"2026-11-01T00:00:00Z\",\"Message\":\"%04d\",\"Padding\":\"%0400d\"}%s",
+            i, i, i == 124 ? "" : "\r\n");
+    check(!fclose(file) && store_read_recent_activity(&history, rows, 100) == 100 &&
+        !wcscmp(rows[0].message, L"0124") && !wcscmp(rows[99].message, L"0025"),
+        L"An expanded activity window finds all 100 complete lines across multiple read boundaries");
+    free(rows);
+    store_destroy(&history);
+}
+
+/* Only the transport tests use a socket. Bind an ephemeral loopback port for one response. */
+typedef struct LocalReply { SOCKET server; const char *text; int length; bool gzip_only; } LocalReply;
+
+static DWORD WINAPI reply_once(void *state)
+{
+    LocalReply *reply = state;
+    fd_set waiting;
+    FD_ZERO(&waiting);
+    FD_SET(reply->server, &waiting);
+    struct timeval timeout = { 3, 0 };
+    if (select(0, &waiting, NULL, NULL, &timeout) != 1) return 1;
+    SOCKET client = accept(reply->server, NULL, NULL);
+    if (client == INVALID_SOCKET) return 1;
+    DWORD ms = 3000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+    char headers[4096] = { 0 };
+    int used = 0;
+    while (used < (int)sizeof(headers) - 1)
+    {
+        int n = recv(client, headers + used, (int)sizeof(headers) - 1 - used, 0);
+        if (n <= 0) break;
+        used += n;
+        headers[used] = 0;
+        if (strstr(headers, "\r\n\r\n")) break;
+    }
+    reply->gzip_only = strstr(headers, "gzip") && !strstr(headers, "deflate");
+    int length = reply->length;
+    for (int sent = 0; sent < length;)
+    {
+        int n = send(client, reply->text + sent, length - sent, 0);
+        if (n <= 0) break;
+        sent += n;
+    }
+    shutdown(client, SD_SEND);
+    closesocket(client);
+    return 0;
+}
+
+static HttpStatus loopback_bytes(const char *reply, size_t bytes, HttpRequest request, HttpResponse *response, bool *gzip_only)
+{
+    struct sockaddr_in address = { 0 };
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int length = sizeof(address);
+    LocalReply local = { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP), reply, (int)bytes };
+    if (local.server == INVALID_SOCKET || bind(local.server, (SOCKADDR *)&address, length) ||
+        getsockname(local.server, (SOCKADDR *)&address, &length) || listen(local.server, 1))
+        check(false, L"An isolated HTTP listener can start");
+    wchar_t url[96];
+    swprintf_s(url, COUNTOF(url), L"http://127.0.0.1:%u/fixture", (unsigned)ntohs(address.sin_port));
+    request.url = url;
+    request.timeout_ms = 3000;
+    HANDLE worker = CreateThread(NULL, 0, reply_once, &local, 0, NULL);
+    if (!worker) check(false, L"The local HTTP fixture can start");
+    HttpStatus status = http_send(NULL, &request, response);
+    if (WaitForSingleObject(worker, 5000) != WAIT_OBJECT_0) check(false, L"The local HTTP fixture finishes");
+    CloseHandle(worker);
+    closesocket(local.server);
+    if (gzip_only) *gzip_only = local.gzip_only;
+    return status;
+}
+
+static HttpStatus loopback(const char *reply, HttpRequest request, HttpResponse *response)
+{
+    return loopback_bytes(reply, strlen(reply), request, response, NULL);
+}
+
+static void test_http(void)
+{
+    static const char exact[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    static const char compressed[] = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\nConnection: close\r\n\r\n"
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
+    static const char chunked[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
+    static const char partial[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi";
+    static const char redirect[] = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect";
+    WSADATA sockets;
+    check(!WSAStartup(MAKEWORD(2, 2), &sockets), L"Windows sockets are available for loopback checks");
+    HttpRequest request = { 0 };
+    HttpResponse response;
+    request.max_bytes = 5;
+    check(loopback(exact, request, &response) == HTTP_OK && response.status == 200 &&
+        response.body_length == 5 && !memcmp(response.body, "hello", 6), L"An exact-size HTTP body has a separate terminator");
+    http_response_free(&response);
+    bool gzip_only = false;
+    check(loopback_bytes(compressed, sizeof(compressed) - 1, request, &response, &gzip_only) == HTTP_OK &&
+        gzip_only && response.body_length == 5 && !memcmp(response.body, "hello", 6),
+        L"Windows requests gzip and applies the size limit to the decoded body");
+    http_response_free(&response);
+    check(loopback(chunked, request, &response) == HTTP_OK && response.body_length == 5 &&
+        !memcmp(response.body, "hello", 6), L"A chunked response can use the full byte limit");
+    http_response_free(&response);
+    check(loopback(partial, request, &response) == HTTP_E_NETWORK && !response.body,
+        L"A short response cannot pass as a complete file");
+    request.max_bytes = 4;
+    check(loopback(exact, request, &response) == HTTP_E_TOO_LARGE && !response.body &&
+        loopback(chunked, request, &response) == HTTP_E_TOO_LARGE && !response.body,
+        L"Both declared and streamed HTTP sizes are bounded");
+    static const char header[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    size_t large = 128 * 1024 + 37;
+    char *stream = xmalloc(sizeof(header) + large);
+    memcpy(stream, header, sizeof(header) - 1);
+    char *body = stream + sizeof(header) - 1;
+    for (size_t i = 0; i < large; i++) body[i] = (char)('A' + i % 26);
+    body[large] = 0;
+    request.max_bytes = large;
+    check(loopback(stream, request, &response) == HTTP_OK && response.body_length == large &&
+        !memcmp(response.body, body, large + 1), L"Responses without a length survive several buffer expansions");
+    http_response_free(&response);
+    request.max_bytes--;
+    check(loopback(stream, request, &response) == HTTP_E_TOO_LARGE && !response.body,
+        L"A large streamed response one byte over the limit is discarded");
+    free(stream);
+    request.max_bytes = 4;
+    request.method = L"HEAD";
+    check(loopback("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n", request, &response) == HTTP_OK &&
+        response.body && !response.body_length && !*response.body, L"HEAD reports the resource size without a body");
+    http_response_free(&response);
+    request.method = NULL;
+    wchar_t target[PATHN];
+    path_join(target, PATHN, directory, L"download.bin");
+    request.save_path = target;
+    request.save_create_new = true;
+    check(loopback(redirect, request, &response) == HTTP_OK && response.status == 302 &&
+        !wcscmp(response.location, L"/next") && !response.body && !file_exists(target),
+        L"A download redirect returns only the location and never follows it automatically");
+    check(loopback(chunked, request, &response) == HTTP_E_TOO_LARGE && !file_exists(target),
+        L"A streamed download that grows past the limit leaves no partial file");
+    request.max_bytes = 5;
+    check(loopback(partial, request, &response) == HTTP_E_NETWORK && !file_exists(target),
+        L"Early EOF removes a partial download even if Windows reports a successful read");
+    check(loopback(exact, request, &response) == HTTP_OK && response.saved_bytes == 5 && !response.body &&
+        loopback(exact, request, &response) == HTTP_E_FILE && file_exists(target),
+        L"Exclusive downloads preserve an existing file on a second attempt");
+    DeleteFileW(target);
+    request.url = L"http://127.0.0.1/";
+    request.deadline = GetTickCount64() - 1;
+    check(http_send(NULL, &request, &response) == HTTP_E_TIMEOUT && !file_exists(target),
+        L"Expired transfers stop before connecting or creating a file");
+    WSACleanup();
+}
+
+
+static void test_unchanged_preferences(void)
+{
+    SettingsStore store;
+    wchar_t path[PATHN], temp[PATHN], error[MSGN];
+    AppSettings *s = xalloc(sizeof(*s));
+    settings_defaults(s);
+    str_copy(s->programs[APP_RADARR].api_key, KEYN, L"offline-test");
+    make_store(&store, L"unchanged");
+    sub_path(path, PATHN, store.data_directory, L"settings.json");
+    sub_path(temp, PATHN, store.data_directory, L"settings.json.tmp");
+    check(store_save_if_changed(&store, s, error, MSGN) && file_exists(path),
+        L"The first automatic save always writes the settings file");
+
+    /* Prevent a replacement so an unnecessary write cannot go unnoticed. */
+    HANDLE deny = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    check(deny != INVALID_HANDLE_VALUE && store_save_if_changed(&store, s, error, MSGN),
+        L"Unchanged preferences need no temporary file");
+    check(!store_save_reviewed(&store, s, error, MSGN),
+        L"An explicit save still checks that settings can be written");
+    s->programs[APP_RADARR].api_key[0] = L'X';
+    check(!store_save_if_changed(&store, s, error, MSGN) && !store_save_if_changed(&store, s, error, MSGN),
+        L"An edited API key requires a write even when the previous attempt failed");
+    s->programs[APP_RADARR].api_key[0] = L'o';
+    s->app_update_timing.daily_minute = 33;
+    check(!store_save_if_changed(&store, s, error, MSGN), L"A schedule edit requires a write");
+    s->app_update_timing.daily_minute = 0;
+
+    char *data;
+    size_t length;
+    check(file_read_all(path, 1 << 20, &data, &length) == FR_OK && strstr(data, "Dark"),
+        L"Read the saved theme before simulating an external edit");
+    memcpy(strstr(data, "Dark"), "Test", 4);
+    write_text(path, data);
+    free(data);
+    check(!store_save_if_changed(&store, s, error, MSGN), L"A same-size file edit invalidates the last save");
+    check(DeleteFileW(path) && !store_save_if_changed(&store, s, error, MSGN),
+        L"A missing settings file cannot count as saved");
+    CloseHandle(deny);
+    check(store_save_if_changed(&store, s, error, MSGN) && file_exists(path),
+        L"An automatic save retries when the destination becomes writable");
+    write_text(path, "{ broken");
+    store_load(&store, s);
+    check(store.load_warning[0] && !store_save_if_changed(&store, s, error, MSGN),
+        L"A load warning still requires explicit review");
+    store_destroy(&store);
+    free(s);
+}
+
 static void test_settings(void)
 {
     AppSettings *defaults = xalloc(sizeof(AppSettings)), *loaded = xalloc(sizeof(AppSettings));
@@ -618,6 +977,21 @@ static void test_settings(void)
     entries = store_read_recent_activity(&big_log, read_back, 4);
     check(entries == 4 && wcscmp(read_back[0].message, L"tie-second") == 0 && wcscmp(read_back[1].message, L"tie-first") == 0,
         L"Tail-reading a large activity log returns the newest entries in stable order");
+    wchar_t previous_log[PATHN];
+    path_join(previous_log, PATHN, big_log.data_directory, L"activity.previous.jsonl");
+    HANDLE current = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check(current != INVALID_HANDLE_VALUE && SetFilePointer(current, 2000000, NULL, FILE_BEGIN) == 2000000 &&
+        SetEndOfFile(current), L"The log rotation fixture reaches the byte limit");
+    CloseHandle(current);
+    HANDLE locked = CreateFileW(previous_log, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    check(locked != INVALID_HANDLE_VALUE && !store_log(&big_log, &entry) &&
+        GetFileAttributesExW(path, GetFileExInfoStandard, &attributes) && attributes.nFileSizeLow == 2000000,
+        L"A locked previous log cannot cause unlimited activity log growth");
+    CloseHandle(locked);
+    check(store_log(&big_log, &entry) && GetFileAttributesExW(previous_log, GetFileExInfoStandard, &attributes) &&
+        attributes.nFileSizeLow == 2000000 && store_read_recent_activity(&big_log, read_back, 4) == 1,
+        L"Rotation resumes after the previous log is unlocked and keeps one backup");
     store_destroy(&big_log);
 
     /* Embedded NUL bytes in JSON must be rejected. */
@@ -636,6 +1010,86 @@ static void test_settings(void)
     store_destroy(&upgrade);
     free(defaults);
     free(loaded);
+}
+
+typedef struct
+{
+    HANDLE first, second;
+    DWORD caller;
+    bool serial;
+    volatile LONG calls[APP_COUNT], overlapped, background;
+} CheckProbe;
+
+static CallStatus probe_check(void *context, const ProgramSettings *program, ULONGLONG deadline, UpdateResult *result)
+{
+    CheckProbe *probe = context;
+    ApplicationId id = program->id;
+    InterlockedIncrement(&probe->calls[id]);
+    if (GetCurrentThreadId() != probe->caller) InterlockedIncrement(&probe->background);
+    result_set(result, id, STATE_UP_TO_DATE, L"1.0", L"1.0", L"Current");
+    if (probe->serial) return CALL_OK;
+
+    /* The two checks must be in progress together. A sequential implementation
+       fails the assertion without relying on how quickly the machine runs. */
+    if (id == APP_RADARR || id == APP_SONARR)
+    {
+        SetEvent(id == APP_RADARR ? probe->first : probe->second);
+        if (WaitForSingleObject(id == APP_RADARR ? probe->second : probe->first, 5000) == WAIT_OBJECT_0)
+            InterlockedIncrement(&probe->overlapped);
+    }
+    if (id == APP_SONARR || id == APP_PLEX)
+    {
+        str_copy(result->message, MSGN, L"Private provider details");
+        return id == APP_SONARR ? CALL_TIMED_OUT : CALL_FAILED;
+    }
+    return CALL_OK;
+}
+
+static void test_parallel_checks(void)
+{
+    const ApplicationId order[] = { APP_RADARR, APP_SONARR, APP_PULSARR, APP_PLEX, APP_SABNZBD };
+    AppSettings *settings = xalloc(sizeof(*settings));
+    Recorder *recorder = xalloc(sizeof(*recorder));
+    SettingsStore store;
+    Coordinator coordinator;
+    CheckProbe probe = { 0 };
+    probe.caller = GetCurrentThreadId();
+    probe.first = CreateEventW(NULL, TRUE, FALSE, NULL);
+    probe.second = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(probe.first && probe.second, L"Prepare independent app checks");
+    only(settings, APP_COUNT, order);
+    make_store(&store, L"parallel");
+    UpdateProvider provider = { &probe, probe_check, NULL, NULL };
+    coordinator_init(&coordinator, settings, &store, provider);
+    check(!coordinator.parallel_checks, L"Providers opt into concurrent checks");
+    coordinator.parallel_checks = true;
+    coordinator.events.context = recorder;
+    coordinator.events.result_changed = record_result;
+    coordinator_run(&coordinator, false);
+    check(probe.overlapped == 2 && !coordinator_is_busy(&coordinator),
+        L"Independent checks overlap and the coordinator waits for all results");
+    bool ordered = recorder->count == 2 * APP_COUNT;
+    for (int i = 0; i < APP_COUNT && ordered; ++i)
+    {
+        UpdateResult *start = &recorder->results[i * 2], *end = start + 1;
+        bool failed = order[i] == APP_SONARR || order[i] == APP_PLEX;
+        ordered = probe.calls[order[i]] == 1 && start->id == order[i] && start->state == STATE_CHECKING &&
+            end->id == order[i] && end->state == (failed ? STATE_ERROR : STATE_UP_TO_DATE) &&
+            !wcsstr(end->message, L"Private");
+    }
+    check(ordered && wcsstr(recorder->results[3].message, L"timed out"),
+        L"Each result is reported once in settings order with safe timeout and failure messages");
+    probe.serial = true;
+    probe.background = 0;
+    coordinator_run(&coordinator, true);
+    bool serial = probe.background == 0;
+    for (int i = 0; i < APP_COUNT; ++i) serial = serial && probe.calls[i] == 2;
+    check(serial, L"Install runs check one app at a time on the run thread");
+    CloseHandle(probe.first);
+    CloseHandle(probe.second);
+    store_destroy(&store);
+    free(recorder);
+    free(settings);
 }
 
 static void test_coordinator(void)
@@ -1121,6 +1575,77 @@ static void test_usage(void)
     free(result);
 }
 
+/* A temporary copy of the test program acts as setup. It only checks arguments
+   and signals the parent's unique event. It never writes to the setup log. */
+static int check_setup_args(int argc, wchar_t **argv)
+{
+    if (argc != 7) return 1;
+    wchar_t log[PATHN], argument[PATHN + 8], event_name[256];
+    bool tray = !wcscmp(argv[1], L"/VERYSILENT");
+    path_change_extension(log, PATHN, argv[0], L".log");
+    swprintf_s(argument, COUNTOF(argument), L"/LOG=%s", log);
+    if (wcscmp(argv[2], L"/SUPPRESSMSGBOXES") || wcscmp(argv[3], L"/NORESTART") ||
+        wcscmp(argv[4], L"/SP-") || wcscmp(argv[5], tray ? L"/RELAUNCH=tray" : L"/RELAUNCH=window") ||
+        wcscmp(argv[6], argument)) return 1;
+    swprintf_s(event_name, COUNTOF(event_name), L"Local\\%s.%s", path_filename(argv[0]), tray ? L"tray" : L"window");
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name);
+    if (!ready) return 1;
+    BOOL ok = SetEvent(ready);
+    CloseHandle(ready);
+    return ok ? 0 : 1;
+}
+
+static void test_setup_handoff(void)
+{
+    wchar_t exe[PATHN], path[PATHN], name[128], id[40], hash[65], lock_name[200], error[MSGN];
+    new_guid_text(id, COUNTOF(id));
+    swprintf_s(name, COUNTOF(name), L"Updater's test setup %s.exe", id);
+    swprintf_s(lock_name, COUNTOF(lock_name), L"Local\\Updater.Test.%s", id);
+    path_join(path, PATHN, directory, name);
+    app_exe_path(exe, PATHN);
+    check(CopyFileW(exe, path, TRUE) && file_hash(path, HASH_SHA256, hash, COUNTOF(hash)),
+        L"The updater test executable stands in for setup");
+#ifdef MCU_DEV
+    check(!self_update_prepare(path, hash, false, lock_name, error, MSGN) && self_update_launch(),
+        L"Development builds refuse even a correctly hashed setup program");
+#else
+    wchar_t wrong[65];
+    wcscpy_s(wrong, COUNTOF(wrong), hash);
+    wrong[0] = wrong[0] == '0' ? '1' : '0';
+    check(!self_update_prepare(path, wrong, false, lock_name, error, MSGN) && self_update_launch(),
+        L"A changed checksum stops setup before the updater exits");
+    HANDLE lock = installer_lock(lock_name);
+    check(lock && !self_update_prepare(path, hash, false, lock_name, error, MSGN),
+        L"Another installation prevents a self-update handoff");
+    CloseHandle(lock);
+    for (int tray = 0; tray < 2; tray++)
+    {
+        wchar_t event_name[256];
+        swprintf_s(event_name, COUNTOF(event_name), L"Local\\%s.%s", name, tray ? L"tray" : L"window");
+        HANDLE ready = CreateEventW(NULL, TRUE, FALSE, event_name);
+        check(ready && self_update_prepare(path, hash, tray != 0, lock_name, error, MSGN) &&
+            WaitForSingleObject(ready, 0) == WAIT_TIMEOUT && !installer_lock(lock_name),
+            L"Setup waits for the explicit final handoff and holds the installation lock");
+        HANDLE edit = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        check(edit == INVALID_HANDLE_VALUE && !DeleteFileW(path), L"Verified setup cannot be overwritten or deleted during shutdown");
+        check(self_update_launch() && WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0,
+            tray ? L"Tray updates run silently and reopen in the tray" :
+            L"Visible updates show progress and reopen the window, including paths with spaces and apostrophes");
+        CloseHandle(ready);
+        for (int retry = 0; retry < 250; retry++)
+        {
+            lock = installer_lock(lock_name);
+            if (lock) break;
+            Sleep(10);
+        }
+        check(lock != NULL && self_update_launch(), L"Setup exit releases the lock and the handoff cannot run twice");
+        CloseHandle(lock);
+    }
+#endif
+    check(DeleteFileW(path) != 0, L"The temporary setup program can be removed after the test");
+}
+
+
 static void test_self_update(void)
 {
     static const char digest[] = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1155,6 +1680,10 @@ static void test_self_update(void)
         L"A newer app release is found with its setup program and checksum");
     check(parse_release_text(release_json(json, sizeof(json), "v0.2.4", "MediaCenterUpdater-0.2.4-Setup.exe", digest, address, false), L"0.2.4", &info) == SELF_UPDATE_CURRENT,
         L"The same app version is not offered as an update");
+    char long_tag[VERN + 8] = "v0.1.0-";
+    memset(long_tag + 7, 'a', sizeof(long_tag) - 8);
+    check(parse_release_text(release_json(json, sizeof(json), long_tag, setup, digest, address, false), L"0.2.4", &info) == SELF_UPDATE_FAILED,
+        L"A long release tag is rejected before the version can be shortened");
     check(parse_release_text(release_json(json, sizeof(json), "v0.2.3", "MediaCenterUpdater-0.2.3-Setup.exe", digest, address, false), L"0.2.4", &info) == SELF_UPDATE_CURRENT,
         L"An older app release cannot trigger a downgrade");
     check(parse_release_text(release_json(json, sizeof(json), "v0.3.0", setup, digest, address, true), L"0.2.4", &info) == SELF_UPDATE_FAILED,
@@ -1171,19 +1700,9 @@ static void test_self_update(void)
         !self_update_is_allowed_download(L"https://github.com@example.invalid/bommerts/Media-Center-Updater/releases/download/v1/MediaCenterUpdater-1.0.0-Setup.exe"),
         L"A download address cannot step outside this app's releases");
 
-    StrBuf script;
-    sb_init(&script);
-    self_update_installer_script(&script, L"C:\\Users\\O'Brien\\AppData\\MediaCenterUpdater-0.3.0-Setup.exe", expected, false, 4242);
-    check(wcsstr(script.p, L"Wait-Process -Id 4242 ") && wcsstr(script.p, L"$file = 'C:\\Users\\O''Brien\\AppData\\MediaCenterUpdater-0.3.0-Setup.exe'\n") &&
-        wcsstr(script.p, L".Hash -ne 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') { exit 1 }") &&
-        wcsstr(script.p, L"@('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/RELAUNCH=window', '/LOG=\"C:\\Users\\O''Brien\\AppData\\MediaCenterUpdater-0.3.0-Setup.log\"')"),
-        L"The update helper waits for the app, rechecks the checksum, and quotes paths safely");
-    script.len = 0;
-    self_update_installer_script(&script, L"C:\\Data\\Setup.exe", expected, true, 1);
-    check(wcsstr(script.p, L"'/VERYSILENT'") && wcsstr(script.p, L"'/RELAUNCH=tray'"), L"An update started from the notification area stays hidden and reopens there");
-    check(wcsstr(script.p, L"$setup = Start-Process -PassThru") && wcsstr(script.p, L"$setup.WaitForExit()"),
-        L"The self-update helper holds the installation lock until setup exits");
-    sb_free(&script);
+    check(parse_release_text("{\"tag_name\":\"v0.1.0\",\"prerelease\":false}", L"0.2.4", &info) == SELF_UPDATE_FAILED &&
+        parse_release_text("{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":\"false\"}", L"0.2.4", &info) == SELF_UPDATE_FAILED,
+        L"Missing or incorrectly typed release flags cannot pass as a stable release");
     free(defaults);
 }
 
@@ -1424,6 +1943,8 @@ static void test_install_safety(void)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc >= 2 && (!wcscmp(argv[1], L"/SILENT") || !wcscmp(argv[1], L"/VERYSILENT")))
+        return check_setup_args(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"--check-restart"))
     {
         DWORD session = 0, size = 0;
@@ -1473,14 +1994,20 @@ int wmain(int argc, wchar_t **argv)
         print(L"FAIL could not create the test folder");
         return 1;
     }
+    if (atexit(remove_fixtures)) { remove_fixtures(); return 1; }
+    test_input_boundaries();
+    test_http();
+    test_activity_order();
+    test_unchanged_preferences();
     test_settings();
+    test_parallel_checks();
     test_coordinator();
     test_discovery();
     test_usage();
+    test_setup_handoff();
     test_self_update();
     test_cleanup();
     test_install_safety();
     print(L"All %d assertions passed. No real updates were installed.", passed);
-    remove_tree(directory);
     return 0;
 }

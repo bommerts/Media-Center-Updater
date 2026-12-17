@@ -3,6 +3,10 @@
 #include "system.h"
 #include "http.h"
 #include <wincrypt.h>
+#include <bcrypt.h>
+#include <intrin.h>
+
+#define SETTINGS_LIMIT (16u * 1024 * 1024)
 
 void store_init(SettingsStore *store, const wchar_t *data_directory)
 {
@@ -73,11 +77,18 @@ static bool unprotect_key(const wchar_t *stored, ProgramSettings *program)
     ok = ok && CryptUnprotectData(&input, NULL, bound ? &entropy : NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &output);
     if (ok)
     {
-        wchar_t *wide = utf8_to_wide((const char *)output.pbData, (int)output.cbData);
-        ok = wcslen(wide) < KEYN;
-        if (ok) str_copy(program->api_key, KEYN, wide);
-        SecureZeroMemory(wide, wcslen(wide) * sizeof(wchar_t));
-        free(wide);
+        /* Reject invalid or truncated text, including embedded zeros. */
+        ok = output.cbData && output.cbData <= (KEYN - 1) * 3;
+        if (ok)
+        {
+            size_t wide_bytes = (output.cbData + 1) * sizeof(wchar_t);
+            wchar_t *wide = xmalloc(wide_bytes);
+            size_t n = decode_utf8_strict((const char *)output.pbData, output.cbData, wide);
+            ok = n && n < KEYN;
+            if (ok) memcpy(program->api_key, wide, (n + 1) * sizeof(*wide));
+            SecureZeroMemory(wide, wide_bytes);
+            free(wide);
+        }
         SecureZeroMemory(output.pbData, output.cbData);
         LocalFree(output.pbData);
     }
@@ -106,7 +117,7 @@ static void read_string(const JsonValue *object, const wchar_t *name, wchar_t *v
 {
     const JsonValue *member = json_get(object, name);
     if (!member) return;
-    if (member->kind == JSON_STRING) str_copy(value, cap, member->text);
+    if (member->kind == JSON_STRING && wcsnlen(member->text, cap) < cap) str_copy(value, cap, member->text);
     else if (member->kind == JSON_NULL) value[0] = 0;
     else *bad = true;
 }
@@ -127,7 +138,6 @@ static bool parse_settings(const JsonValue *root, AppSettings *settings, bool *k
     bool bad = false;
     int mode = 0, unit = INTERVAL_HOURS, hours = 0, app_mode = 0, app_unit = INTERVAL_DAYS;
     ScheduleTiming *schedule = &settings->schedule, *app_timing = &settings->app_update_timing;
-    settings_defaults(settings);
     read_int(root, L"SettingsVersion", &settings->settings_version, &bad);
     read_string(root, L"Theme", settings->theme, COUNTOF(settings->theme), &bad);
     read_bool(root, L"MinimizeToTray", &settings->minimize_to_tray, &bad);
@@ -171,28 +181,28 @@ static bool parse_settings(const JsonValue *root, AppSettings *settings, bool *k
         {
             if (item->kind == JSON_NULL) continue;
             if (item->kind != JSON_OBJECT) return false;
-            ProgramSettings program;
             int id = 0;
-            memset(&program, 0, sizeof(program));
-            program.enabled = program.auto_install = program.wait_while_in_use = true;
             read_int(item, L"Id", &id, &bad);
-            program.id = (ApplicationId)id;
-            read_bool(item, L"Enabled", &program.enabled, &bad);
-            read_bool(item, L"AutoInstall", &program.auto_install, &bad);
-            read_string(item, L"ServerUrl", program.server_url, COUNTOF(program.server_url), &bad);
+            if (id < 0 || id >= APP_COUNT || settings_program(settings, (ApplicationId)id)) continue;
+            /* Defaults already cleared all five slots. Populate each once in the saved order. */
+            ProgramSettings *program = &settings->programs[settings->program_count++];
+            program->id = (ApplicationId)id;
+            program->enabled = program->auto_install = program->wait_while_in_use = true;
+            program->server_url[0] = program->api_key[0] = 0;
+            read_bool(item, L"Enabled", &program->enabled, &bad);
+            read_bool(item, L"AutoInstall", &program->auto_install, &bad);
+            read_string(item, L"ServerUrl", program->server_url, COUNTOF(program->server_url), &bad);
             const JsonValue *key = json_get(item, L"ApiKey");
             if (key && key->kind == JSON_STRING)
             {
-                if (key->text[0] && !unprotect_key(key->text, &program))
+                if (key->text[0] && !unprotect_key(key->text, program))
                 {
-                    program.api_key[0] = 0;
+                    program->api_key[0] = 0;
                     *key_failed = true;
                 }
             }
             else if (key && key->kind != JSON_NULL) bad = true;
-            read_bool(item, L"WaitWhileInUse", &program.wait_while_in_use, &bad);
-            if (id < 0 || id >= APP_COUNT || settings_program(settings, (ApplicationId)id)) continue;
-            settings->programs[settings->program_count++] = program;
+            read_bool(item, L"WaitWhileInUse", &program->wait_while_in_use, &bad);
         }
         for (int id = 0; id < APP_COUNT; id++)
             if (!settings_program(settings, (ApplicationId)id))
@@ -221,9 +231,10 @@ void store_load(SettingsStore *store, AppSettings *settings)
     char *data;
     size_t length;
     store->load_warning[0] = 0;
+    store->saved_size = 0;
     settings_defaults(settings);
     path_join(path, COUNTOF(path), store->data_directory, L"settings.json");
-    FileRead read = file_read_all(path, 16 * 1024 * 1024, &data, &length);
+    FileRead read = file_read_all(path, SETTINGS_LIMIT, &data, &length);
     if (read == FR_MISSING) return;
 
     JsonDoc *doc = read == FR_OK ? json_parse_utf8(data, length) : NULL;
@@ -263,6 +274,30 @@ static void write_time(StrBuf *sb, const wchar_t *name, const DateTimeOffset *va
 }
 
 static const wchar_t *bool_text(bool value) { return value ? L"true" : L"false"; }
+
+static bool digest(const void *data, size_t size, unsigned char hash[32])
+{
+    return size <= SETTINGS_LIMIT &&
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)data, (ULONG)size, hash, 32) >= 0;
+}
+
+/* Only reuse a successful write when both the input and encrypted file still
+   match. Keep no extra plaintext copy of API keys. Called under the store lock. */
+static bool already_saved(SettingsStore *store, const AppSettings *settings)
+{
+    unsigned char hash[32];
+    if (!store->saved_size || store->load_warning[0] || !digest(settings, sizeof(*settings), hash) ||
+        memcmp(hash, store->saved_input_hash, sizeof(hash))) return false;
+
+    wchar_t path[PATHN];
+    char *data;
+    size_t length;
+    path_join(path, COUNTOF(path), store->data_directory, L"settings.json");
+    bool same = file_read_all(path, store->saved_size, &data, &length) == FR_OK &&
+        length == store->saved_size && digest(data, length, hash) && !memcmp(hash, store->saved_file_hash, sizeof(hash));
+    free(data);
+    return same;
+}
 
 static bool save(SettingsStore *store, const AppSettings *settings, bool reviewed, wchar_t *error, size_t error_cap)
 {
@@ -336,6 +371,11 @@ static bool save(SettingsStore *store, const AppSettings *settings, bool reviewe
         else ok = wrote && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING);
         DWORD code = GetLastError();
         if (!ok) DeleteFileW(temporary);
+        else
+        {
+            store->saved_size = digest(settings, sizeof(*settings), store->saved_input_hash) &&
+                digest(utf8, length, store->saved_file_hash) ? length : 0;
+        }
         LeaveCriticalSection(&store->lock);
         free(utf8);
         if (!ok)
@@ -353,6 +393,15 @@ static bool save(SettingsStore *store, const AppSettings *settings, bool reviewe
 bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
 {
     return save(store, settings, false, error, error_cap);
+}
+
+/* Scheduled and explicitly reviewed saves always go through the full write path. */
+bool store_save_if_changed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
+{
+    EnterCriticalSection(&store->lock);
+    bool same = already_saved(store, settings);
+    LeaveCriticalSection(&store->lock);
+    return same || store_save(store, settings, error, error_cap);
 }
 
 bool store_save_reviewed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap)
@@ -382,19 +431,32 @@ bool store_log(SettingsStore *store, const ActivityEntry *entry)
     path_join(path, COUNTOF(path), store->data_directory, L"activity.jsonl");
     path_join(previous, COUNTOF(previous), store->data_directory, L"activity.previous.jsonl");
     EnterCriticalSection(&store->lock);
-    WIN32_FILE_ATTRIBUTE_DATA info;
-    if (GetFileAttributesExW(path, GetFileExInfoStandard, &info) &&
-        (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) > 2000000)
-        MoveFileExW(path, previous, MOVEFILE_REPLACE_EXISTING);
-    bool ok = file_append(path, utf8, length);
+    bool ok = file_append_rotated(path, previous, utf8, length, 2000000);
     LeaveCriticalSection(&store->lock);
     free(utf8);
     return ok;
 }
 
+/* Search backwards without reading before the start of the tail buffer. */
+static size_t line_start(const char *data, size_t end)
+{
+    const __m128i lf = _mm_set1_epi8('\n');
+    while (end >= 16)
+    {
+        end -= 16;
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(data + end));
+        unsigned long index;
+        if (_BitScanReverse(&index, _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, lf)))) return end + index + 1;
+    }
+    while (end && data[end - 1] != '\n') end--;
+    return end;
+}
+
 int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int max_entries)
 {
     enum { LINES = 100 };
+    if (!entries || max_entries <= 0) return 0;
+    if (max_entries > LINES) max_entries = LINES;
     wchar_t path[PATHN];
     path_join(path, COUNTOF(path), store->data_directory, L"activity.jsonl");
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -409,15 +471,17 @@ int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int
 
     /* Read only the tail of the log instead of loading the entire file into memory. */
     char *data = NULL;
-    size_t length = 0, start = 0;
-    uint64_t window = 128u * 1024;
+    struct { size_t start, length; } spans[LINES];
+    int lines;
+    size_t length;
+    uint64_t window = 16u * 1024;
     for (;;)
     {
         uint64_t want = (uint64_t)file_size.QuadPart < window ? (uint64_t)file_size.QuadPart : window;
         LARGE_INTEGER offset;
         offset.QuadPart = file_size.QuadPart - (LONGLONG)want;
         if (!SetFilePointerEx(file, offset, NULL, FILE_BEGIN)) { free(data); CloseHandle(file); return 0; }
-        data = xrealloc(data, (size_t)want + 1);
+        data = xrealloc(data, (size_t)want);
         length = 0;
         while (length < (size_t)want)
         {
@@ -431,65 +495,71 @@ int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int
             if (!read) break;
             length += read;
         }
-        data[length] = 0;
 
-        /* Find where the last LINES lines start. */
-        start = length;
-        int lines = 0;
-        while (start > 0)
+        /* Only the last 100 physical lines qualify, even when a line is damaged.
+           Discard a partial first line unless this window starts at byte zero. */
+        size_t end = length;
+        if (end && data[end - 1] == '\n') end--;
+        lines = 0;
+        while (lines < LINES)
         {
-            if (data[start - 1] == '\n' && start != length && ++lines == LINES) break;
-            start--;
+            size_t start = line_start(data, end);
+            if (!start && offset.QuadPart) break;
+            spans[lines].start = start;
+            spans[lines++].length = end - start;
+            if (!start) break;
+            end = start - 1;
         }
         if (lines == LINES || offset.QuadPart == 0) break;
         window *= 2;
     }
     CloseHandle(file);
 
-    ActivityEntry *recent = xmalloc(sizeof(ActivityEntry) * LINES);
-    int count = 0;
-    for (size_t at = start; at < length && count < LINES;)
+    /* Rank small indices, not 2 KB records. Later log lines win ties. */
+    int order[LINES], count = 0;
+    for (int i = 0; i < lines; i++)
     {
-        size_t end = at;
-        while (end < length && data[end] != '\n') end++;
-        JsonDoc *doc = json_parse_utf8(data + at, end - at);
-        if (doc && doc->root->kind == JSON_OBJECT)
+        JsonDoc *doc = json_parse_utf8(data + spans[i].start, spans[i].length);
+        DateTimeOffset when = { 0 };
+        if (doc && dto_parse(json_string(doc->root, L"Time"), &when) &&
+            (count < max_entries || when.ticks > entries[order[count - 1]].time.ticks))
         {
-            ActivityEntry *entry = &recent[count];
-            memset(entry, 0, sizeof(*entry));
-            if (dto_parse(json_string(doc->root, L"Time"), &entry->time))
+            int slot;
+            if (count < max_entries) slot = count++;
+            else slot = order[count - 1];    /* reuse the oldest row */
+            int at = count - 1;
+            while (at && entries[order[at - 1]].time.ticks < when.ticks)
             {
-                str_copy(entry->application, COUNTOF(entry->application), json_string(doc->root, L"Application"));
-                str_copy(entry->message, COUNTOF(entry->message), json_string(doc->root, L"Message"));
-                entry->is_error = json_is_true(doc->root, L"IsError");
-                count++;
+                order[at] = order[at - 1];
+                at--;
             }
+            order[at] = slot;
+            ActivityEntry *entry = &entries[slot];
+            memset(entry, 0, sizeof(*entry));
+            entry->time = when;
+            str_copy(entry->application, COUNTOF(entry->application), json_string(doc->root, L"Application"));
+            str_copy(entry->message, COUNTOF(entry->message), json_string(doc->root, L"Message"));
+            entry->is_error = json_is_true(doc->root, L"IsError");
         }
         json_free(doc);
-        at = end + 1;
     }
     free(data);
 
-    /* Newest first. Reverse first so chronological logs are already sorted, then stable insertion sort by timestamp. */
-    for (int i = 0; i < count / 2; i++)
+    /* Chronological files need no moves. Otherwise follow each cycle once. */
+    for (int i = 0; i < count; i++)
     {
-        ActivityEntry swap = recent[i];
-        recent[i] = recent[count - 1 - i];
-        recent[count - 1 - i] = swap;
-    }
-    for (int i = 1; i < count; i++)
-    {
-        ActivityEntry item = recent[i];
-        int j = i;
-        while (j > 0 && recent[j - 1].time.ticks < item.time.ticks)
+        if (order[i] == i) continue;
+        ActivityEntry temp = entries[i];
+        int to = i;
+        while (order[to] != i)
         {
-            recent[j] = recent[j - 1];
-            j--;
+            int from = order[to];
+            entries[to] = entries[from];
+            order[to] = to;
+            to = from;
         }
-        recent[j] = item;
+        entries[to] = temp;
+        order[to] = to;
     }
-    int written = count < max_entries ? count : max_entries;
-    if (written > 0) memcpy(entries, recent, sizeof(ActivityEntry) * (size_t)written);
-    free(recent);
-    return written;
+    return count;
 }

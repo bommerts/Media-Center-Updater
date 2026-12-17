@@ -2,6 +2,7 @@
 #include "common.h"
 #include <shlobj.h>
 #include <stdio.h>
+#include <emmintrin.h>
 
 /* ---- Memory ---- */
 
@@ -40,39 +41,32 @@ wchar_t *xwcsdup(const wchar_t *text)
     return copy;
 }
 
-typedef struct ArenaBlock { struct ArenaBlock *next; size_t used, cap; } ArenaBlock;
-
-void *arena_alloc(Arena *arena, size_t size)
+void *arena_grow(Arena *arena, size_t size)
 {
-    size = (size + 15) & ~(size_t)15;
-    ArenaBlock *block = arena->head;
-    if (!block || block->cap - block->used < size)
-    {
-        /* Start with a small block so tiny JSON/XML documents do not allocate 64 KB each, then grow up to 64 KB. */
-        size_t next_cap = block ? block->cap * 2 : 4096;
-        if (next_cap > 65536) next_cap = 65536;
-        size_t cap = size > next_cap ? size : next_cap;
-        block = xmalloc(sizeof(ArenaBlock) + cap);
-        block->used = 0;
-        block->cap = cap;
-        block->next = arena->head;
-        arena->head = block;
-    }
-    void *result = (char *)(block + 1) + block->used;
-    block->used += size;
-    return result;
+    /* Keep ordinary blocks below 8 KiB including the header. Each full
+       block fits 168 JSON nodes. Large strings still get the space they need. */
+    enum { NODE_BLOCK = 8 * 1024 - 128 };
+    size_t cap = arena->head ? arena->head->cap * 2 : 4096;
+    if (cap > NODE_BLOCK) cap = NODE_BLOCK;
+    if (cap < size) cap = size;
+    ArenaBlock *block = xmalloc(sizeof(*block) + cap);
+    block->used = size;
+    block->cap = cap;
+    block->next = arena->head;
+    arena->head = block;
+    return block + 1;
 }
 
 void arena_free(Arena *arena)
 {
     ArenaBlock *block = arena->head;
+    arena->head = NULL; /* The document itself may be inside the first block. */
     while (block)
     {
         ArenaBlock *next = block->next;
         free(block);
         block = next;
     }
-    arena->head = NULL;
 }
 
 /* ---- Strings ---- */
@@ -218,6 +212,51 @@ void sb_appendf(StrBuf *sb, const wchar_t *format, ...)
     sb->p[sb->len] = 0;
 }
 
+/* JSON and XML are mostly ASCII. Widen 16 nonzero ASCII bytes per step,
+   then let Windows validate and decode the remainder at a character boundary. */
+size_t decode_utf8_strict(const char *text, size_t length, wchar_t *dst)
+{
+    if (!text || !length || length > INT_MAX) return 0;
+    size_t i = 0;
+    const __m128i zero = _mm_setzero_si128();
+    while (length - i >= 16)
+    {
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(text + i));
+        if (_mm_movemask_epi8(_mm_cmpgt_epi8(bytes, zero)) != 0xffff) break;
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_unpacklo_epi8(bytes, zero));
+        _mm_storeu_si128((__m128i *)(dst + i + 8), _mm_unpackhi_epi8(bytes, zero));
+        i += 16;
+    }
+    while (i < length && (unsigned char)text[i] < 128)
+    {
+        if (!text[i]) return 0;
+        dst[i] = text[i];
+        i++;
+    }
+    if (i < length)
+    {
+        int left = (int)(length - i);
+        if (memchr(text + i, 0, left)) return 0;
+        int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text + i, left, dst + i, left);
+        if (!count) return 0;
+        i += count;
+    }
+    dst[i] = 0;
+    return i;
+}
+
+bool valid_utf16(const wchar_t *text, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+    {
+        wchar_t ch = text[i];
+        if (!ch) return false;
+        if (ch < 0xd800 || ch > 0xdfff) continue;
+        if (ch > 0xdbff || ++i == length || text[i] < 0xdc00 || text[i] > 0xdfff) return false;
+    }
+    return true;
+}
+
 wchar_t *utf8_to_wide(const char *text, int length)
 {
     if (length < 0) length = (int)strlen(text);
@@ -300,8 +339,19 @@ bool file_write_all(const wchar_t *path, const void *data, size_t length)
     return ok;
 }
 
-bool file_append(const wchar_t *path, const void *data, size_t length)
+/* Keep one previous file. If rotation fails, skip the entry instead of
+   growing a locked log. This is also called by the crash filter. */
+bool file_append_rotated(const wchar_t *path, const wchar_t *previous, const void *data, size_t length, size_t limit)
 {
+    if (length > limit) return false;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &info))
+    {
+        uint64_t size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+        if (size > limit - length && !MoveFileExW(path, previous, MOVEFILE_REPLACE_EXISTING)) return false;
+    }
+    else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+
     HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return false;
     bool ok = write_handle(file, data, length);
@@ -594,7 +644,8 @@ bool dto_parse(const wchar_t *text, DateTimeOffset *out)
     else if (*p == L'+' || *p == L'-')
     {
         int sign = *p++ == L'-' ? -1 : 1, hours, minutes;
-        if (!read_digits(&p, 2, &hours) || *p++ != L':' || !read_digits(&p, 2, &minutes) || hours > 14 || minutes > 59) return false;
+        if (!read_digits(&p, 2, &hours) || *p++ != L':' || !read_digits(&p, 2, &minutes)) return false;
+        if (hours > 14 || minutes > 59 || (hours == 14 && minutes)) return false;
         offset = sign * (hours * 60 + minutes);
     }
     else

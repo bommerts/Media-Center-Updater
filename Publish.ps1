@@ -1,5 +1,5 @@
 # Builds Media Center Updater.
-#   .\Publish.ps1              run the tests, then build the app into the App folder
+#   .\Publish.ps1              build and test the app, then replace the EXE in the App folder
 #   .\Publish.ps1 -Installer   also build the setup program (needs Inno Setup 6)
 #   .\Publish.ps1 -Dev         build a development copy that runs without administrator rights (see README.md)
 param([switch]$SkipTests, [switch]$Installer, [switch]$Dev)
@@ -7,12 +7,12 @@ $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
     # Load the Microsoft C compiler (x64) into this session unless a developer prompt already did.
-    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         $vs = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
         if (-not $vs) { throw 'The Microsoft C compiler was not found. Install Visual Studio or its Build Tools with "Desktop development with C++".' }
         $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-        cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+        cmd.exe /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
         }
         if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'The Microsoft C compiler could not be loaded.' }
@@ -21,17 +21,17 @@ try {
 
     $buildDir = if ($Dev) { 'build\dev' } else { 'build\release' }
     $cache = Join-Path $buildDir 'CMakeCache.txt'
-    if (Test-Path $cache) {
-        $compiler = Select-String -Path $cache -Pattern '^CMAKE_C_COMPILER:FILEPATH=(.+)$' | Select-Object -First 1
-        if ($compiler -and -not (Test-Path $compiler.Matches[0].Groups[1].Value)) {
-            Remove-Item -Recurse -Force $buildDir
-        }
+    # Use the generator already configured here, even if Ninja was installed later.
+    $configure = @()
+    if (-not (Test-Path -LiteralPath $cache)) {
+        $generator = if (Get-Command ninja.exe -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
+        $configure = @('-G', $generator)
     }
-    $generator = if (Get-Command ninja.exe -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
+    $testing = if ($SkipTests) { 'OFF' } else { 'ON' }
     $devOption = if ($Dev) { 'ON' } else { 'OFF' }
-    cmake -S . -B $buildDir -G $generator -DCMAKE_BUILD_TYPE=Release "-DMCU_DEV=$devOption" | Out-Null
+    cmake.exe -S . -B $buildDir @configure -DCMAKE_BUILD_TYPE=Release "-DMCU_DEV=$devOption" "-DBUILD_TESTING=$testing" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'CMake could not prepare the build.' }
-    cmake --build $buildDir
+    cmake.exe --build $buildDir
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
     if (-not $SkipTests) {
@@ -44,10 +44,19 @@ try {
     }
 
     $appDir = Join-Path $PSScriptRoot 'App'
-    if (Test-Path $appDir) { Remove-Item -Recurse -Force $appDir }
-    New-Item -ItemType Directory -Path $appDir | Out-Null
-    Copy-Item (Join-Path $buildDir 'MediaCenterUpdater.exe') $appDir
-    Write-Host ('Run: ' + (Join-Path $appDir 'MediaCenterUpdater.exe'))
+    New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+    $exe = Join-Path $appDir 'MediaCenterUpdater.exe'
+    $staged = Join-Path $appDir ('MediaCenterUpdater.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        Copy-Item -LiteralPath (Join-Path $buildDir 'MediaCenterUpdater.exe') -Destination $staged
+        # A PowerShell $null passed as a .NET string becomes an empty file path.
+        if (Test-Path -LiteralPath $exe) { [System.IO.File]::Replace($staged, $exe, [System.Management.Automation.Language.NullString]::Value) }
+        else { [System.IO.File]::Move($staged, $exe) }
+    }
+    finally {
+        if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
+    }
+    Write-Host ('Run: ' + $exe)
 
     if ($Installer) {
         # Needs Inno Setup 6: https://jrsoftware.org/isinfo.php

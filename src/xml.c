@@ -1,13 +1,26 @@
 #include "xml.h"
 
-typedef struct Parser { const wchar_t *p; Arena *arena; int depth; } Parser;
+enum { MAX_INPUT = 32 * 1024 * 1024, MAX_TEXT = 16 * 1024 * 1024, MAX_NODES = 262144 };
+typedef struct Parser
+{
+    const wchar_t *p;
+    Arena *arena;
+    int depth, nodes;
+    size_t remaining;
+    StrBuf text;             /* shared by the parent and all its descendants */
+} Parser;
 
 static bool is_space(wchar_t ch) { return ch == L' ' || ch == L'\t' || ch == L'\n' || ch == L'\r'; }
-static bool is_name_char(wchar_t ch) { return ch && !is_space(ch) && !wcschr(L"<>/=\"'&?!", ch); }
+static bool is_name_char(wchar_t ch)
+{
+    if ((unsigned)((ch | 32) - 'a') < 26 || (unsigned)(ch - '0') < 10) return true;
+    return ch && !is_space(ch) && !wcschr(L"<>/=\"'&?!", ch);
+}
 static void skip_space(Parser *parser) { while (is_space(*parser->p)) parser->p++; }
 
 static const wchar_t *arena_text(Arena *arena, const wchar_t *text, size_t length)
 {
+    if (!length) return L"";
     wchar_t *copy = arena_alloc(arena, (length + 1) * sizeof(wchar_t));
     memcpy(copy, text, length * sizeof(wchar_t));
     copy[length] = 0;
@@ -81,7 +94,7 @@ static bool decode_reference(Parser *parser, StrBuf *out)
 
 static XmlNode *parse_element(Parser *parser)
 {
-    if (*parser->p != L'<' || ++parser->depth > 64) return NULL;
+    if (*parser->p != L'<' || ++parser->depth > 64 || ++parser->nodes > MAX_NODES) return NULL;
     const wchar_t *name = ++parser->p;
     while (is_name_char(*parser->p)) parser->p++;
     size_t name_length = (size_t)(parser->p - name);
@@ -112,8 +125,7 @@ static XmlNode *parse_element(Parser *parser)
         bool keep_xmlns = attribute_length == 5 && wcsncmp(attribute, L"xmlns", 5) == 0;
         if (keep_xmlns)
         {
-            StrBuf value;
-            sb_init(&value);
+            StrBuf value = { 0 };
             while (*parser->p && *parser->p != quote)
             {
                 if (*parser->p == L'<') { sb_free(&value); return NULL; }
@@ -151,85 +163,88 @@ static XmlNode *parse_element(Parser *parser)
     }
     parser->p++;
 
-    StrBuf text;
-    sb_init(&text);
+    /* Append each run once. A parent's range already includes its children's
+       text, including CDATA and decoded references. */
+    size_t start = parser->text.len;
     XmlNode **tail = &node->first;
-    bool ok = false;
     for (;;)
     {
-        if (!*parser->p) break;
-        if (*parser->p == L'&') { if (!decode_reference(parser, &text)) break; continue; }
+        if (!*parser->p || parser->text.len - start > parser->remaining) return NULL;
+        if (*parser->p == L'&') { if (!decode_reference(parser, &parser->text)) return NULL; continue; }
         if (*parser->p != L'<')
         {
             const wchar_t *run = parser->p;
             while (*parser->p && *parser->p != L'<' && *parser->p != L'&') parser->p++;
-            sb_append_n(&text, run, (size_t)(parser->p - run));
-            continue;
-        }
-        if (wcsncmp(parser->p, L"<![CDATA[", 9) == 0)
-        {
-            const wchar_t *end = wcsstr(parser->p + 9, L"]]>");
-            if (!end) break;
-            sb_append_n(&text, parser->p + 9, (size_t)(end - parser->p - 9));
-            parser->p = end + 3;
-            continue;
-        }
-        if (parser->p[1] == L'!' || parser->p[1] == L'?')
-        {
-            if (!skip_comment_or_instruction(parser)) break;
+            sb_append_n(&parser->text, run, (size_t)(parser->p - run));
             continue;
         }
         if (parser->p[1] == L'/')
         {
             parser->p += 2;
-            if (wcsncmp(parser->p, name, name_length) != 0) break;
+            if (wcsncmp(parser->p, name, name_length) != 0) return NULL;
             parser->p += name_length;
             skip_space(parser);
-            if (*parser->p != L'>') break;
+            if (*parser->p != L'>') return NULL;
             parser->p++;
-            ok = true;
             break;
         }
+        if (wcsncmp(parser->p, L"<![CDATA[", 9) == 0)
+        {
+            const wchar_t *end = wcsstr(parser->p + 9, L"]]>");
+            if (!end) return NULL;
+            sb_append_n(&parser->text, parser->p + 9, (size_t)(end - parser->p - 9));
+            parser->p = end + 3;
+            continue;
+        }
+        if (parser->p[1] == L'!' || parser->p[1] == L'?')
+        {
+            if (!skip_comment_or_instruction(parser)) return NULL;
+            continue;
+        }
         XmlNode *child = parse_element(parser);
-        if (!child) break;
+        if (!child) return NULL;
         *tail = child;
         tail = &child->next;
-        sb_append(&text, child->text);
     }
-    if (ok) node->text = arena_text(parser->arena, text.p, text.len);
-    sb_free(&text);
+    /* Bound all copies together, even with many nested parent elements. */
+    size_t length = parser->text.len - start;
+    parser->remaining -= length;
+    node->text = length ? arena_text(parser->arena, parser->text.p + start, length) : L"";
     parser->depth--;
-    return ok ? node : NULL;
+    return node;
 }
 
-static wchar_t *decode_document(const char *data, size_t length)
+static const wchar_t *decode_document(Arena *arena, const char *data, size_t length)
 {
     const unsigned char *bytes = (const unsigned char *)data;
     if (length >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)))
     {
+        if (length % 2) return NULL;
         bool big_endian = bytes[0] == 0xFE;
         size_t count = (length - 2) / 2;
-        wchar_t *wide = xalloc((count + 1) * sizeof(wchar_t));
+        wchar_t *wide = arena_alloc(arena, (count + 1) * sizeof(*wide));
         for (size_t i = 0; i < count; i++)
         {
             unsigned char a = bytes[2 + i * 2], b = bytes[3 + i * 2];
             wide[i] = (wchar_t)(big_endian ? (a << 8) | b : (b << 8) | a);
         }
-        return wide;
+        wide[count] = 0;
+        return valid_utf16(wide, count) ? wide : NULL;
     }
-    if (length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) { data += 3; length -= 3; }
-    if (!length || length > 0x7FFFFFF0) return NULL;
-    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, (int)length, NULL, 0);
-    if (!needed) return NULL;
-    wchar_t *wide = xalloc(((size_t)needed + 1) * sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, (int)length, wide, needed);
-    return wide;
+    wchar_t *wide = arena_alloc(arena, (length + 1) * sizeof(*wide));
+    return decode_utf8_strict(data, length, wide) ? wide : NULL;
 }
 
-XmlDoc *xml_parse_text(const wchar_t *text)
+static XmlDoc *parse_document(const char *bytes, const wchar_t *text, size_t length)
 {
-    XmlDoc *doc = xalloc(sizeof(XmlDoc));
-    Parser parser = { text, &doc->arena, 0 };
+    if (!length || length > MAX_INPUT) return NULL;
+    Arena arena = { 0 };
+    XmlDoc *doc = arena_alloc(&arena, sizeof(*doc));
+    doc->root = NULL;
+    doc->arena = arena;
+    if (bytes) text = decode_document(&doc->arena, bytes, length);
+    if (!text) { xml_free(doc); return NULL; }
+    Parser parser = { text, &doc->arena, 0, 0, MAX_TEXT };
     bool ok = true;
     if (*parser.p == 0xFEFF) parser.p++;
     /* Prolog: declaration, comments and processing instructions. "<!DOCTYPE" is not skipped, so it fails. */
@@ -249,6 +264,7 @@ XmlDoc *xml_parse_text(const wchar_t *text)
         if (!*parser.p) break;
         if (!skip_comment_or_instruction(&parser)) { doc->root = NULL; break; }
     }
+    sb_free(&parser.text);
     if (!doc->root)
     {
         xml_free(doc);
@@ -257,20 +273,21 @@ XmlDoc *xml_parse_text(const wchar_t *text)
     return doc;
 }
 
+XmlDoc *xml_parse_text(const wchar_t *text)
+{
+    size_t length = text ? wcsnlen(text, MAX_INPUT + 1) : 0;
+    if (length > MAX_INPUT || !valid_utf16(text, length)) return NULL;
+    return parse_document(NULL, text, length);
+}
+
 XmlDoc *xml_parse(const char *data, size_t length)
 {
-    wchar_t *text = decode_document(data, length);
-    if (!text) return NULL;
-    XmlDoc *doc = xml_parse_text(text);
-    free(text);
-    return doc;
+    return data ? parse_document(data, NULL, length) : NULL;
 }
 
 void xml_free(XmlDoc *doc)
 {
-    if (!doc) return;
-    arena_free(&doc->arena);
-    free(doc);
+    if (doc) arena_free(&doc->arena);
 }
 
 const XmlNode *xml_child(const XmlNode *node, const wchar_t *name)

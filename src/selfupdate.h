@@ -31,13 +31,10 @@ bool self_update_download(HttpSendFn send, void *send_context, const SelfUpdateI
     wchar_t *file, size_t file_cap, wchar_t *error, size_t error_cap);
 /* Removes old setup logs and a setup program left behind in the data folder's AppUpdates folder. */
 void self_update_prune(const wchar_t *data_directory);
-/* Starts a hidden helper that waits for this process to exit, checks the file again, then runs the setup
-   program silently. The caller must exit right after this returns, because the setup program will not
-   replace a running copy. The setup program reopens the app when it finishes. */
-bool self_update_start_installer(const wchar_t *installer_path, const wchar_t *sha256, bool reopen_in_tray,
-    wchar_t *error, size_t error_cap);
-/* The PowerShell script that helper runs. `process_id` is the process it waits for. */
-void self_update_installer_script(StrBuf *script, const wchar_t *installer_path, const wchar_t *sha256,
-    bool reopen_in_tray, DWORD process_id);
+/* Prepare before closing the window, then launch once after releasing the
+   instance mutex. A launch without a pending update does nothing. */
+bool self_update_prepare(const wchar_t *path, const wchar_t *sha256, bool tray, const wchar_t *lock_name,
+    wchar_t *error, size_t cap);
+bool self_update_launch(void);
 
 #endif

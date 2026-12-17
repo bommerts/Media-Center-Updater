@@ -19,7 +19,8 @@ static void lower_ascii(wchar_t *text)
 
 bool url_parse(const wchar_t *text, Url *out)
 {
-    memset(out, 0, sizeof(*out));
+    /* Every other field is assigned on success. User info is optional. */
+    out->userinfo[0] = 0;
     for (const wchar_t *p = text; *p; p++)
         if (*p <= 0x20 || *p == 0x7F || *p == L'\\') return false;
 
@@ -110,12 +111,33 @@ bool url_is_loopback(const Url *url)
     return parts == 4;
 }
 
-void url_format(const Url *url, wchar_t *dst, size_t cap)
+size_t url_format(const Url *url, wchar_t *dst, size_t cap)
 {
-    bool default_port = (wcscmp(url->scheme, L"https") == 0 && url->port == 443) ||
-        (wcscmp(url->scheme, L"http") == 0 && url->port == 80) || url->port == 0;
-    if (default_port) str_fmt(dst, cap, L"%s://%s%s%s%s", url->scheme, url->host, url->path, url->query, url->fragment);
-    else str_fmt(dst, cap, L"%s://%s:%d%s%s%s", url->scheme, url->host, url->port, url->path, url->query, url->fragment);
+    if (!cap) return 0;
+    dst[0] = 0;
+    bool default_port = (url->port == 443 && !wcscmp(url->scheme, L"https")) ||
+        (url->port == 80 && !wcscmp(url->scheme, L"http")) || !url->port;
+    wchar_t port[8];
+    wchar_t *p = port + COUNTOF(port) - 1;
+    *p = 0;
+    if (!default_port)
+    {
+        if (url->port < 1 || url->port > 65535) return 0;
+        for (int value = url->port; value; value /= 10) *--p = (wchar_t)(L'0' + value % 10);
+        *--p = L':';
+    }
+    const wchar_t *parts[] = { url->scheme, L"://", url->host, p, url->path, url->query, url->fragment };
+    size_t used = 0;
+    for (size_t i = 0; i < COUNTOF(parts); i++)
+    {
+        if (!parts[i][0]) continue;
+        size_t n = wcslen(parts[i]);
+        if (n >= cap - used) { dst[0] = 0; return 0; }
+        memcpy(dst + used, parts[i], n * sizeof(*dst));
+        used += n;
+    }
+    dst[used] = 0;
+    return used;
 }
 
 bool url_resolve(const Url *base, const wchar_t *reference, Url *out)
@@ -125,7 +147,7 @@ bool url_resolve(const Url *base, const wchar_t *reference, Url *out)
     wchar_t origin[400];
     Url root = *base;
     root.path[0] = root.query[0] = root.fragment[0] = 0;
-    url_format(&root, origin, COUNTOF(origin));
+    if (!url_format(&root, origin, COUNTOF(origin))) { free(combined); return false; }
 
     const wchar_t *scheme_end = wcsstr(reference, L"://");
     if (scheme_end && scheme_end - reference < 16 && wcscspn(reference, L"/?#") > (size_t)(scheme_end - reference))
@@ -152,13 +174,14 @@ void url_escape_data(const wchar_t *text, wchar_t *dst, size_t cap)
     char *utf8 = wide_to_utf8(text, NULL);
     size_t n = 0;
     if (cap) dst[0] = 0;
-    for (const unsigned char *p = (const unsigned char *)utf8; *p && n + 4 < cap; p++)
+    for (const unsigned char *p = (const unsigned char *)utf8; *p && n + 1 < cap; p++)
     {
         if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
             *p == '-' || *p == '_' || *p == '.' || *p == '~')
             dst[n++] = *p;
         else
         {
+            if (n + 3 >= cap) break;
             static const wchar_t hex[] = L"0123456789ABCDEF";
             dst[n++] = L'%';
             dst[n++] = hex[*p >> 4];
@@ -186,7 +209,9 @@ static HINTERNET session_for(bool direct)
 #ifdef WINHTTP_OPTION_DECOMPRESSION
         if (*slot)
         {
-            DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_ALL;
+            /* WinHTTP rejects some zlib-wrapped deflate replies. Advertise
+               gzip so servers can send a compatible stream or plain data. */
+            DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_GZIP;
             WinHttpSetOption(*slot, WINHTTP_OPTION_DECOMPRESSION, &decompress, sizeof(decompress));
         }
 #endif
@@ -210,9 +235,9 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
 {
     (void)context;
     memset(response, 0, sizeof(*response));
-    Url *url = xalloc(sizeof(Url));
+    Url *url = xmalloc(sizeof(Url));
     wchar_t *object = NULL;
-    char *buffer = xmalloc(65536);
+    char *buffer = NULL;
     HINTERNET connection = NULL, handle = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
     HttpStatus result = HTTP_E_NETWORK;
@@ -231,16 +256,21 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
     if (!session) goto done;
     connection = WinHttpConnect(session, url->host, (INTERNET_PORT)url->port, 0);
     if (!connection) { result = map_error(GetLastError()); goto done; }
-    size_t object_cap = wcslen(url->path) + wcslen(url->query) + 1;
-    object = xmalloc(sizeof(wchar_t) * object_cap);
-    str_fmt(object, object_cap, L"%s%s", url->path, url->query);
-    handle = WinHttpOpenRequest(connection, request->method ? request->method : L"GET", object, NULL,
+    if (url->query[0])
+    {
+        size_t path_len = wcslen(url->path), query_len = wcslen(url->query);
+        object = xmalloc((path_len + query_len + 1) * sizeof(*object));
+        memcpy(object, url->path, path_len * sizeof(*object));
+        memcpy(object + path_len, url->query, (query_len + 1) * sizeof(*object));
+    }
+    handle = WinHttpOpenRequest(connection, request->method ? request->method : L"GET", object ? object : url->path, NULL,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, wcscmp(url->scheme, L"https") == 0 ? WINHTTP_FLAG_SECURE : 0);
     if (!handle) { result = map_error(GetLastError()); goto done; }
 
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-    WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled));
-    WinHttpSetTimeouts(handle, (int)timeout, (int)timeout, (int)timeout, (int)timeout);
+    if (!WinHttpSetOption(handle, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+        !WinHttpSetTimeouts(handle, (int)timeout, (int)timeout, (int)timeout, (int)timeout))
+        goto done;
 
     if (!WinHttpSendRequest(handle, request->headers ? request->headers : WINHTTP_NO_ADDITIONAL_HEADERS,
             request->headers ? (DWORD)-1 : 0, request->body ? (LPVOID)request->body : WINHTTP_NO_REQUEST_DATA,
@@ -261,29 +291,39 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
             WINHTTP_NO_HEADER_INDEX))
         response->location[0] = 0;
 
-    bool save = request->save_path && status >= 200 && status < 300;
-    uint64_t limit = request->max_bytes ? request->max_bytes : (save ? UINT64_MAX : 32u * 1024 * 1024);
+    bool save = request->save_path != NULL;
+    if (save && (status < 200 || status >= 300))
+    {
+        /* Redirects and errors need only the status and location. */
+        result = HTTP_OK;
+        goto done;
+    }
+    bool no_body = status == 204 || status == 304 || (request->method && str_ieq(request->method, L"HEAD"));
+    uint64_t limit = request->max_bytes ? request->max_bytes : UINT64_MAX;
+    if (!save && limit > 32u * 1024 * 1024) limit = 32u * 1024 * 1024;
     wchar_t length_text[32];
     size = sizeof(length_text);
     uint64_t content_length = 0;
-    bool has_length = WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, length_text, &size,
+    bool has_length = !no_body && WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, length_text, &size,
         WINHTTP_NO_HEADER_INDEX) != 0;
     if (has_length)
     {
         content_length = _wcstoui64(length_text, NULL, 10);
         if (content_length > limit) { result = HTTP_E_TOO_LARGE; goto done; }
     }
+    size_t capacity = 0;
     if (save)
     {
         file = CreateFileW(request->save_path, GENERIC_WRITE, 0, NULL,
             request->save_create_new ? CREATE_NEW : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) { result = HTTP_E_FILE; goto done; }
+        buffer = xmalloc(65536);
     }
-
-    size_t capacity = 0;
-    if (!save && has_length && content_length > 0 && content_length <= 8u * 1024 * 1024)
+    else
     {
-        capacity = (size_t)content_length + 1;
+        /* The extra byte holds the terminator or detects data over the limit. */
+        capacity = has_length && content_length <= 8u * 1024 * 1024 ? (size_t)content_length + 1 : 16384;
+        if (capacity > limit + 1) capacity = (size_t)limit + 1;
         response->body = xmalloc(capacity);
     }
     uint64_t total = 0;
@@ -295,8 +335,20 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
             result = HTTP_E_TIMEOUT;
             goto done;
         }
-        DWORD read = 0;
-        if (!WinHttpReadData(handle, buffer, 65536, &read)) { result = map_error(GetLastError()); goto done; }
+        char *destination = buffer;
+        DWORD room = 65536, read = 0;
+        if (!save)
+        {
+            if (total == capacity)
+            {
+                capacity *= 2;
+                if (capacity > limit + 1) capacity = (size_t)limit + 1;
+                response->body = xrealloc(response->body, capacity);
+            }
+            destination = response->body + (size_t)total;
+            if (capacity - total < room) room = (DWORD)(capacity - total);
+        }
+        if (!WinHttpReadData(handle, destination, room, &read)) { result = map_error(GetLastError()); goto done; }
         if (!read) break;
         total += read;
         if (total > limit) { result = HTTP_E_TOO_LARGE; goto done; }
@@ -305,21 +357,11 @@ HttpStatus http_send(void *context, const HttpRequest *request, HttpResponse *re
             DWORD written = 0;
             if (!WriteFile(file, buffer, read, &written, NULL) || written != read) { result = HTTP_E_FILE; goto done; }
         }
-        else
-        {
-            if (response->body_length + read + 1 > capacity)
-            {
-                capacity = capacity ? capacity * 2 : 65536;
-                while (response->body_length + read + 1 > capacity) capacity *= 2;
-                response->body = xrealloc(response->body, capacity);
-            }
-            memcpy(response->body + response->body_length, buffer, read);
-            response->body_length += read;
-        }
     }
+    if (has_length && total != content_length) goto done;
     if (!save)
     {
-        if (!response->body) response->body = xmalloc(1);
+        response->body_length = (size_t)total;
         response->body[response->body_length] = 0;
     }
     response->saved_bytes = save ? total : 0;

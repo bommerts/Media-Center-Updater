@@ -1,14 +1,19 @@
 #include "models.h"
 
-void program_defaults(ProgramSettings *program, ApplicationId id)
+static void init_program(ProgramSettings *program, ApplicationId id)
 {
-    memset(program, 0, sizeof(*program));
     program->id = id;
     program->enabled = true;
     program->auto_install = true;
     program->wait_while_in_use = true;
     if (id == APP_RADARR) str_copy(program->server_url, COUNTOF(program->server_url), L"http://localhost:7878");
     if (id == APP_SONARR) str_copy(program->server_url, COUNTOF(program->server_url), L"http://localhost:8989");
+}
+
+void program_defaults(ProgramSettings *program, ApplicationId id)
+{
+    memset(program, 0, sizeof(*program));
+    init_program(program, id);
 }
 
 void settings_defaults(AppSettings *settings)
@@ -26,7 +31,7 @@ void settings_defaults(AppSettings *settings)
     settings->app_update_timing.daily_hour = 3;
     settings->app_update_timing.daily_days = ALL_DAYS;
     settings->program_count = APP_COUNT;
-    for (int i = 0; i < APP_COUNT; i++) program_defaults(&settings->programs[i], (ApplicationId)i);
+    for (int i = 0; i < APP_COUNT; i++) init_program(&settings->programs[i], (ApplicationId)i);
 }
 
 ProgramSettings *settings_program(AppSettings *settings, ApplicationId id)

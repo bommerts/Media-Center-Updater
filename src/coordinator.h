@@ -1,4 +1,4 @@
-/* Runs checks and installs one app at a time, and keeps the schedule. */
+/* Independent checks can overlap. Install runs process one app at a time. */
 #ifndef MCU_COORDINATOR_H
 #define MCU_COORDINATOR_H
 
@@ -21,6 +21,7 @@ typedef struct Coordinator
     UpdateProvider provider;
     CoordinatorEvents events;
     volatile LONG busy;
+    bool parallel_checks;       /* enable only for a thread-safe check callback */
 } Coordinator;
 
 /* The monitored apps as they were when a run began, so later edits only affect the next run. */

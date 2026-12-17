@@ -1,7 +1,9 @@
+#define COBJMACROS
 #include "integration.h"
 #include "system.h"
 #include "xml.h"
 #include <shellapi.h>
+#include <taskschd.h>
 
 #define TASK_NAMESPACE L"http://schemas.microsoft.com/windows/2004/02/mit/task"
 
@@ -38,7 +40,7 @@ void tray_remove(TrayIcon *tray)
     tray->added = false;
 }
 
-/* ---- Startup task. Task Scheduler is driven through schtasks.exe. ---- */
+/* ---- Startup task ---- */
 
 typedef struct TaskResult { DWORD exit_code; wchar_t *output; } TaskResult;
 
@@ -110,16 +112,49 @@ static bool is_task_not_found(const TaskResult *result)
     return result->exit_code != 0 && not_found[0] && str_ifind(result->output, not_found);
 }
 
+/* Ask Task Scheduler for the flag directly. Keep the XML query as a
+   fallback if this Windows configuration does not allow the COM call. */
+static StartupState task_enabled(const wchar_t *name)
+{
+    HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return STARTUP_UNKNOWN;
+    StartupState state = STARTUP_UNKNOWN;
+    ITaskService *service = NULL;
+    ITaskFolder *folder = NULL;
+    IRegisteredTask *task = NULL;
+    BSTR root = SysAllocString(L"\\"), task_path = SysAllocString(name);
+    VARIANT empty = { 0 };
+    VARIANT_BOOL enabled;
+    if (!root || !task_path || FAILED(CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER,
+            &IID_ITaskService, (void **)&service))) goto done;
+    if (FAILED(ITaskService_Connect(service, empty, empty, empty, empty)) ||
+        FAILED(ITaskService_GetFolder(service, root, &folder))) goto done;
+    HRESULT found = ITaskFolder_GetTask(folder, task_path, &task);
+    if (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) state = STARTUP_OFF;
+    else if (SUCCEEDED(found) && task && SUCCEEDED(IRegisteredTask_get_Enabled(task, &enabled)))
+        state = enabled ? STARTUP_ON : STARTUP_OFF;
+
+done:
+    if (task) IRegisteredTask_Release(task);
+    if (folder) ITaskFolder_Release(folder);
+    if (service) ITaskService_Release(service);
+    SysFreeString(root);
+    SysFreeString(task_path);
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return state;
+}
+
 StartupState startup_state(wchar_t *error, size_t error_cap)
 {
     if (app_is_development()) return STARTUP_OFF;
     wchar_t name[260];
     TaskResult result;
     if (!task_name(name, COUNTOF(name), error, error_cap)) return STARTUP_UNKNOWN;
+    StartupState state = task_enabled(name);
+    if (state != STARTUP_UNKNOWN) return state;
     const wchar_t *arguments[] = { L"/Query", L"/TN", name, L"/XML" };
     if (!run_task_command(arguments, COUNTOF(arguments), &result, error, error_cap)) return STARTUP_UNKNOWN;
 
-    StartupState state = STARTUP_UNKNOWN;
     if (result.exit_code != 0)
     {
         if (is_task_not_found(&result)) state = STARTUP_OFF;

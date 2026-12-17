@@ -1,3 +1,4 @@
+#define COBJMACROS
 #include "system.h"
 #include "xml.h"
 #include <bcrypt.h>
@@ -7,6 +8,7 @@
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <wintrust.h>
+#include <wbemidl.h>
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(status) (((NTSTATUS)(status)) >= 0)
@@ -92,6 +94,47 @@ bool proc_command_line(DWORD id, wchar_t **out)
     }
     if (buffer != stack) free(buffer);
     return ok;
+}
+
+/* The fallback asks local WMI for just this app's Unicode command line.
+   Avoid starting a shell and converting its console output to JSON. */
+bool proc_wmi_command_line(DWORD id, wchar_t **out)
+{
+    *out = NULL;
+    HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return false;
+
+    IWbemLocator *locator = NULL;
+    IWbemServices *services = NULL;
+    IWbemCallResult *call = NULL;
+    IWbemClassObject *process = NULL;
+    VARIANT value;
+    VariantInit(&value);
+    wchar_t path[64];
+    str_fmt(path, COUNTOF(path), L"Win32_Process.Handle=\"%lu\"", id);
+    BSTR space = SysAllocString(L"ROOT\\CIMV2"), object = SysAllocString(path);
+    if (!space || !object || FAILED(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+            &IID_IWbemLocator, (void **)&locator))) goto done;
+    if (FAILED(IWbemLocator_ConnectServer(locator, space, NULL, NULL, NULL, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
+            NULL, NULL, &services))) goto done;
+    if (FAILED(CoSetProxyBlanket((IUnknown *)services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
+            RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE))) goto done;
+    if (FAILED(IWbemServices_GetObject(services, object, WBEM_FLAG_RETURN_IMMEDIATELY, NULL, NULL, &call)) ||
+        !call || IWbemCallResult_GetResultObject(call, 20000, &process) != S_OK || !process) goto done;
+    if (SUCCEEDED(IWbemClassObject_Get(process, L"CommandLine", 0, &value, NULL, NULL)) &&
+        V_VT(&value) == VT_BSTR && V_BSTR(&value) && *V_BSTR(&value))
+        *out = xwcsdup(V_BSTR(&value));
+
+done:
+    VariantClear(&value);
+    if (process) IWbemClassObject_Release(process);
+    if (call) IWbemCallResult_Release(call);
+    if (services) IWbemServices_Release(services);
+    if (locator) IWbemLocator_Release(locator);
+    SysFreeString(space);
+    SysFreeString(object);
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return *out != NULL;
 }
 
 static TOKEN_USER *token_user_from_token(HANDLE token)

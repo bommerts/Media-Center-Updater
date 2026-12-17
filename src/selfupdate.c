@@ -1,7 +1,6 @@
 #include "selfupdate.h"
 #include "providers.h"
 #include "system.h"
-#include <wincrypt.h>
 
 #define REPOSITORY L"bommerts/Media-Center-Updater"
 #define DOWNLOAD_PREFIX L"https://github.com/" REPOSITORY L"/releases/download/"
@@ -51,7 +50,7 @@ static bool is_hex64(const wchar_t *text)
 
 bool self_update_is_allowed_download(const wchar_t *text)
 {
-    Url *url = xalloc(sizeof(Url));
+    Url *url = xmalloc(sizeof(Url));
     bool ok = url_parse(text, url) && wcscmp(url->scheme, L"https") == 0 && !url->userinfo[0] &&
         str_istarts(text, DOWNLOAD_PREFIX) && str_iends(url->path, L"-Setup.exe") &&
         !wcsstr(url->path, L"/.") && !wcschr(url->path, L'%');
@@ -65,9 +64,13 @@ SelfUpdateCheck self_update_parse_release(const JsonValue *release, const wchar_
     Version current, latest;
     wchar_t tag[VERN], expected[VERN + 64];
     if (!version_parse(current_version, &current)) return fail(error, error_cap, L"This app's own version could not be read.");
-    if (json_is_true(release, L"prerelease") || json_is_true(release, L"draft"))
+    const JsonValue *prerelease = json_get(release, L"prerelease"), *draft = json_get(release, L"draft");
+    if (!prerelease || prerelease->kind != JSON_FALSE || !draft || draft->kind != JSON_FALSE)
         return fail(error, error_cap, L"GitHub did not return a stable release.");
-    str_copy(tag, COUNTOF(tag), json_string(release, L"tag_name"));
+    const wchar_t *name = json_string(release, L"tag_name");
+    if (wcsnlen(name, COUNTOF(tag)) == COUNTOF(tag))
+        return fail(error, error_cap, L"The latest release has a version that could not be compared.");
+    str_copy(tag, COUNTOF(tag), name);
     str_trim(tag);
     const wchar_t *version = tag;
     while (*version == L'v') version++;
@@ -83,7 +86,7 @@ SelfUpdateCheck self_update_parse_release(const JsonValue *release, const wchar_
         const wchar_t *digest = json_string(asset, L"digest"), *url = json_string(asset, L"browser_download_url");
         if (wcsncmp(digest, L"sha256:", 7) != 0 || !is_hex64(digest + 7))
             return fail(error, error_cap, L"The release did not include a SHA-256 checksum, so it cannot be installed automatically.");
-        if (!self_update_is_allowed_download(url))
+        if (wcsnlen(url, URLN) == URLN || !self_update_is_allowed_download(url))
             return fail(error, error_cap, L"The release's setup program has an unexpected download address.");
         memset(info, 0, sizeof(*info));
         str_copy(info->version, COUNTOF(info->version), version);
@@ -139,7 +142,7 @@ bool self_update_download(HttpSendFn send, void *send_context, const SelfUpdateI
     str_fmt(name, COUNTOF(name), L"MediaCenterUpdater-%s-Setup.exe", info->version);
     path_join(path, COUNTOF(path), folder, name);
 
-    Url *current = xalloc(sizeof(Url)), *next = xalloc(sizeof(Url));
+    Url *current = xmalloc(sizeof(Url)), *next = xmalloc(sizeof(Url));
     wchar_t *address = xalloc(sizeof(wchar_t) * URLN);
     ULONGLONG deadline = GetTickCount64() + 10 * 60 * 1000;
     bool ok = false, finished = false;
@@ -164,13 +167,10 @@ bool self_update_download(HttpSendFn send, void *send_context, const SelfUpdateI
             /* GitHub serves release files from its own content host. */
             if (!response.location[0]) str_copy(error, error_cap, L"The download redirect had no destination.");
             else if (!url_parse(address, current) || !url_resolve(current, response.location, next) ||
-                wcscmp(next->scheme, L"https") != 0 || next->userinfo[0] || !str_iends(next->host, L".githubusercontent.com"))
+                wcscmp(next->scheme, L"https") != 0 || next->userinfo[0] || !str_iends(next->host, L".githubusercontent.com") ||
+                !url_format(next, address, URLN))
                 str_copy(error, error_cap, L"GitHub redirected the download to an unexpected address.");
-            else
-            {
-                url_format(next, address, URLN);
-                finished = false;
-            }
+            else finished = false;
         }
         else if (response.status < 200 || response.status >= 300)
             str_fmt(error, error_cap, L"The download failed with HTTP %d.", response.status);
@@ -206,76 +206,65 @@ void self_update_prune(const wchar_t *data_directory)
     files_prune(folder, L"*.log", INSTALLER_LOGS_KEPT, 0);
 }
 
-/* A PowerShell single-quoted string. */
-static void append_quoted(StrBuf *script, const wchar_t *value)
+/* The UI thread verifies setup before closing the window. Keep the file
+   open without write or delete sharing until Windows has started it. */
+static struct
 {
-    sb_append_ch(script, L'\'');
-    for (; *value; value++)
-    {
-        if (*value == L'\'') sb_append_ch(script, L'\'');
-        sb_append_ch(script, *value);
-    }
-    sb_append_ch(script, L'\'');
-}
+    HANDLE lock, file;
+    wchar_t path[PATHN];
+    bool tray;
+} setup;
 
-void self_update_installer_script(StrBuf *script, const wchar_t *installer_path, const wchar_t *sha256,
-    bool reopen_in_tray, DWORD process_id)
-{
-    wchar_t log[PATHN], log_argument[PATHN + 16], checksum[80];
-    path_change_extension(log, COUNTOF(log), installer_path, L".log");
-    str_fmt(log_argument, COUNTOF(log_argument), L"/LOG=\"%s\"", log);
-    str_copy(checksum, COUNTOF(checksum), sha256);
-    CharUpperW(checksum);
-
-    /* When the app was open on screen, the setup program shows a progress window (no questions asked)
-       so the user can see the update happening. From the tray it runs with no window at all. */
-    sb_appendf(script, L"$ErrorActionPreference = 'Stop'\nWait-Process -Id %lu -Timeout 120 -ErrorAction SilentlyContinue\n$file = ",
-        process_id);
-    append_quoted(script, installer_path);
-    /* Check again right before running, in case the file changed after the app verified it. */
-    sb_append(script, L"\nif ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ");
-    append_quoted(script, checksum);
-    sb_appendf(script, L") { exit 1 }\n$setup = Start-Process -PassThru -FilePath $file -ArgumentList @('%s', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/RELAUNCH=%s', ",
-        reopen_in_tray ? L"/VERYSILENT" : L"/SILENT", reopen_in_tray ? L"tray" : L"window");
-    append_quoted(script, log_argument);
-    /* Hold the inherited lock through setup only, without waiting for the reopened updater. */
-    sb_append(script, L")\n$setup.WaitForExit()");
-}
-
-bool self_update_start_installer(const wchar_t *installer_path, const wchar_t *sha256, bool reopen_in_tray,
-    wchar_t *error, size_t error_cap)
+bool self_update_prepare(const wchar_t *path, const wchar_t *sha256, bool tray, const wchar_t *lock_name,
+    wchar_t *error, size_t cap)
 {
     if (app_is_development())
     {
-        str_copy(error, error_cap, L"Development copies cannot install updates.");
+        str_copy(error, cap, L"Development copies cannot install updates.");
         return false;
     }
-    if (!is_hex64(sha256))
+    if (!is_hex64(sha256) || wcsnlen(path, PATHN) == PATHN || !path_is_absolute(path))
     {
-        str_copy(error, error_cap, L"Invalid checksum.");
+        str_copy(error, cap, L"Invalid setup path or checksum.");
         return false;
     }
-    wchar_t system[PATHN], powershell[PATHN], directory[PATHN];
-    StrBuf script;
-    sb_init(&script);
-    self_update_installer_script(&script, installer_path, sha256, reopen_in_tray, GetCurrentProcessId());
+    if (setup.lock || !(setup.lock = installer_lock(lock_name)))
+    {
+        str_copy(error, cap, L"Another installation may still be running. Try again later.");
+        return false;
+    }
 
-    DWORD chars = 0;
-    DWORD bytes = (DWORD)(script.len * sizeof(wchar_t));
-    CryptBinaryToStringW((const BYTE *)script.p, bytes, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &chars);
-    wchar_t *encoded = xalloc(((size_t)chars + 1) * sizeof(wchar_t));
-    bool ok = CryptBinaryToStringW((const BYTE *)script.p, bytes, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded, &chars) != 0;
-    sb_free(&script);
+    wchar_t actual[65];
+    setup.file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (setup.file == INVALID_HANDLE_VALUE || !file_hash(path, HASH_SHA256, actual, COUNTOF(actual)) ||
+        !str_ieq(actual, sha256))
+    {
+        if (setup.file != INVALID_HANDLE_VALUE) CloseHandle(setup.file);
+        CloseHandle(setup.lock);
+        setup.lock = NULL;
+        str_copy(error, cap, L"The setup program could not be verified again. It was not run.");
+        return false;
+    }
+    str_copy(setup.path, COUNTOF(setup.path), path);
+    setup.tray = tray;
+    return true;
+}
 
-    folder_system(system, COUNTOF(system));
-    path_join(powershell, COUNTOF(powershell), system, L"WindowsPowerShell\\v1.0\\powershell.exe");
-    path_dirname(directory, COUNTOF(directory), installer_path);
-    const wchar_t *arguments[] = { L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"Bypass", L"-WindowStyle", L"Hidden",
-        L"-EncodedCommand", encoded };
-    HANDLE lock = installer_lock(INSTALL_LOCK);
-    ok = ok && lock && proc_install(lock, powershell, arguments, COUNTOF(arguments), directory, 0, NULL) == PROC_OK;
-    if (lock) CloseHandle(lock);
-    free(encoded);
-    if (!ok) str_copy(error, error_cap, lock ? L"Windows could not start the update." : L"Another installation may still be running. Try again later.");
-    return ok;
+bool self_update_launch(void)
+{
+    if (!setup.lock) return true;
+    wchar_t directory[PATHN], log[PATHN], log_argument[PATHN + 8];
+    path_dirname(directory, COUNTOF(directory), setup.path);
+    path_change_extension(log, COUNTOF(log), setup.path, L".log");
+    str_fmt(log_argument, COUNTOF(log_argument), L"/LOG=%s", log);
+    const wchar_t *arguments[] = {
+        setup.tray ? L"/VERYSILENT" : L"/SILENT", L"/SUPPRESSMSGBOXES", L"/NORESTART", L"/SP-",
+        setup.tray ? L"/RELAUNCH=tray" : L"/RELAUNCH=window", log_argument
+    };
+    /* Setup inherits the lock. Its exit releases the last handle. */
+    bool started = proc_install(setup.lock, setup.path, arguments, COUNTOF(arguments), directory, 0, NULL) == PROC_OK;
+    CloseHandle(setup.file);
+    CloseHandle(setup.lock);
+    setup.lock = NULL;
+    return started;
 }

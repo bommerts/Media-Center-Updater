@@ -39,14 +39,8 @@ static LONG WINAPI record_crash(EXCEPTION_POINTERS *exception)
     if (bytes > 1)
     {
         path_join(path, COUNTOF(path), store.data_directory, L"crash.log");
-        WIN32_FILE_ATTRIBUTE_DATA info;
-        if (GetFileAttributesExW(path, GetFileExInfoStandard, &info) &&
-            (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) > 512u * 1024)
-        {
-            path_join(previous, COUNTOF(previous), store.data_directory, L"crash.previous.log");
-            MoveFileExW(path, previous, MOVEFILE_REPLACE_EXISTING);
-        }
-        file_append(path, utf8, (size_t)(bytes - 1));
+        path_join(previous, COUNTOF(previous), store.data_directory, L"crash.previous.log");
+        file_append_rotated(path, previous, utf8, (size_t)(bytes - 1), 512u * 1024);
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -105,6 +99,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     self_update_prune(store.data_directory);
     providers_init(&providers, NULL, NULL);
     coordinator_init(&coordinator, &settings, &store, providers_interface(&providers));
+    /* Each built-in check owns its requests and responses. */
+    coordinator.parallel_checks = true;
 
     int exit_code = 1;
     if (main_window_create(instance, &settings, &store, &coordinator, start_in_tray, show_command))
@@ -119,11 +115,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
         }
         exit_code = (int)message.wParam;
     }
-    main_window_shutdown();
-    store_destroy(&store);
     if (show_wait) UnregisterWaitEx(show_wait, INVALID_HANDLE_VALUE);
+    main_window_shutdown();
     if (show_event) CloseHandle(show_event);
     ReleaseMutex(mutex);
     CloseHandle(mutex);
+    /* Inno Setup checks the instance mutex. Start only after it is released. */
+    if (!self_update_launch())
+    {
+        ActivityEntry entry = { 0 };
+        entry.time = dto_now();
+        entry.is_error = true;
+        str_copy(entry.application, COUNTOF(entry.application), L"Media Center Updater");
+        str_copy(entry.message, COUNTOF(entry.message), L"Windows could not start the update. Reopen the updater and try again.");
+        store_log(&store, &entry);
+        exit_code = 1;
+    }
+    store_destroy(&store);
     return exit_code;
 }

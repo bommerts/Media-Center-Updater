@@ -101,6 +101,43 @@ bool coordinator_begin(Coordinator *coordinator, RunSnapshot *snapshot)
     return true;
 }
 
+/* Keep the first check on the scan thread. Other workers only read the snapshot
+   and write their own result. The scan thread still sends all events in order. */
+typedef struct CheckJob
+{
+    PTP_WORK work;
+    const UpdateProvider *provider;
+    const ProgramSettings *program;
+    CallStatus status;
+    UpdateResult result;
+} CheckJob;
+
+static CallStatus check_one(const UpdateProvider *provider, const ProgramSettings *program, UpdateResult *result)
+{
+    return provider->check(provider->context, program, GetTickCount64() + 2 * 60 * 1000, result);
+}
+
+static void CALLBACK check_worker(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK work)
+{
+    CheckJob *job = context;
+    job->status = check_one(job->provider, job->program, &job->result);
+}
+
+static CheckJob *queue_checks(const Coordinator *coordinator, const RunSnapshot *snapshot)
+{
+    if (!coordinator->parallel_checks || snapshot->count <= 1) return NULL;
+    CheckJob *jobs = xalloc((size_t)(snapshot->count - 1) * sizeof(*jobs));
+    for (int i = 1; i < snapshot->count; i++)
+    {
+        CheckJob *job = &jobs[i - 1];
+        job->provider = &coordinator->provider;
+        job->program = &snapshot->programs[i];
+        job->work = CreateThreadpoolWork(check_worker, job, NULL);
+        if (job->work) SubmitThreadpoolWork(job->work);
+    }
+    return jobs;
+}
+
 int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, bool install_updates)
 {
     int updated = 0, available = 0, needs_attention = 0, waiting = 0;
@@ -115,6 +152,8 @@ int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, b
     write_activity(coordinator, L"Updater", install_updates ? L"Scan and automatic updates started."
         : L"Update check started. No updates will be installed during this check.", false);
 
+    /* An earlier install can invalidate a later check. Always check and install serially. */
+    CheckJob *jobs = install_updates ? NULL : queue_checks(coordinator, snapshot);
     for (int i = 0; i < snapshot->count; i++)
     {
         const ProgramSettings *program = &snapshot->programs[i];
@@ -124,8 +163,16 @@ int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, b
         result_set(shown, program->id, STATE_CHECKING, L"", L"", L"Checking for updates...");
         notify_result(coordinator, shown);
 
-        CallStatus status = coordinator->provider.check(coordinator->provider.context, program,
-            GetTickCount64() + 2 * 60 * 1000, result);
+        CheckJob *job = jobs && i ? &jobs[i - 1] : NULL;
+        CallStatus status;
+        if (job && job->work)
+        {
+            WaitForThreadpoolWorkCallbacks(job->work, FALSE);
+            CloseThreadpoolWork(job->work);
+            status = job->status;
+            if (status == CALL_OK) *result = job->result;
+        }
+        else status = check_one(&coordinator->provider, program, result); /* also handles a queue failure */
         if (status == CALL_OK)
         {
             notify_result(coordinator, result);
@@ -189,6 +236,8 @@ int coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, b
             needs_attention++;
         }
     }
+
+    free(jobs);
 
     wchar_t waiting_text[80] = L"";
     if (waiting > 0) str_fmt(waiting_text, COUNTOF(waiting_text), L"%d waiting, ", waiting);

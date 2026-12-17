@@ -18,7 +18,8 @@ typedef struct Url
 bool url_parse(const wchar_t *text, Url *out);
 bool url_is_http(const Url *url);                       /* http or https */
 bool url_is_loopback(const Url *url);
-void url_format(const Url *url, wchar_t *dst, size_t cap);
+/* Returns the written length, or zero if the URL does not fit. */
+size_t url_format(const Url *url, wchar_t *dst, size_t cap);
 bool url_resolve(const Url *base, const wchar_t *reference, Url *out);
 void url_escape_data(const wchar_t *text, wchar_t *dst, size_t cap);
 

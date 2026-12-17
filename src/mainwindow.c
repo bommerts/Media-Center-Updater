@@ -9,6 +9,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
+#include <uxtheme.h>
 
 #define WIDE2(text) L##text
 #define WIDE(text) WIDE2(text)
@@ -55,6 +56,14 @@ typedef struct Panel
     Decor decor[160], previous[160];
     int decor_count, previous_count;
 } Panel;
+
+typedef struct LayoutBatch
+{
+    Panel *panel;
+    POINT origin;
+    HDWP moves;
+    bool failed;
+} LayoutBatch;
 
 typedef struct InfoBar { HWND title, message, action; Severity severity; bool open; } InfoBar;
 
@@ -103,13 +112,13 @@ static struct
     /* Header and footer. */
     HWND title, subtitle, busy_ring, check, install, tabs[2], next_run_text, background_text;
     Panel panels[2];
+    LayoutBatch *batch;
 
     /* Updates tab. */
     InfoBar summary;
     HWND apps_title, monitored_text, activity_title, open_logs, empty_activity;
     ProgramRow rows[APP_COUNT];
     ActivityRow activity_rows[ACTIVITY_ROWS];
-    ActivityEntry activity[ACTIVITY_ROWS];
     int activity_count;
 
     /* Settings tab. */
@@ -138,6 +147,7 @@ static void refresh_app_update_controls(void);
 static void refresh_schedule_text(void);
 static void run_updates(bool install);
 static void install_app_update(bool automatic);
+static void app_update_failed(const wchar_t *reason, bool automatic);
 
 /* ---- Small helpers ---- */
 
@@ -179,10 +189,18 @@ static void format_time(int64_t ticks, wchar_t *dst, size_t cap)
     time_format_local(ticks, L"MMM d", L" at ", L"h:mm tt", dst, cap);
 }
 
-static void start_thread(LPTHREAD_START_ROUTINE routine, void *parameter)
+/* The worker owns the job on success. Erase any saved keys on failure. */
+static bool start_thread(LPTHREAD_START_ROUTINE routine, void *job, size_t size)
 {
-    HANDLE thread = CreateThread(NULL, 0, routine, parameter, 0, NULL);
-    if (thread) CloseHandle(thread);
+    HANDLE thread = CreateThread(NULL, 0, routine, job, 0, NULL);
+    if (!thread)
+    {
+        SecureZeroMemory(job, size);
+        free(job);
+        return false;
+    }
+    CloseHandle(thread);
+    return true;
 }
 
 static void info_set(InfoBar *bar, const wchar_t *title, const wchar_t *message, Severity severity)
@@ -250,6 +268,13 @@ static COLORREF state_color(const ProgramRow *row)
     }
 }
 
+static void enable_row(ProgramRow *row)
+{
+    enable(row->monitor, row->editable);
+    enable(row->auto_install, !app_is_development() && row->settings->enabled && row->editable);
+    enable(row->usage, row->editable);
+}
+
 static void refresh_row(ProgramRow *row)
 {
     wchar_t version[VERN * 2 + 48];
@@ -257,9 +282,7 @@ static void refresh_row(ProgramRow *row)
     set_text(row->state_text, state_label(row));
     set_text(row->version, version);
     set_text(row->message_text, row->message);
-    enable(row->monitor, row->editable);
-    enable(row->auto_install, !app_is_development() && row->settings->enabled && row->editable);
-    enable(row->usage, row->editable);
+    enable_row(row);
 }
 
 static void apply_result(const UpdateResult *result)
@@ -273,35 +296,36 @@ static void apply_result(const UpdateResult *result)
     refresh_row(row);
 }
 
-static void refresh_activity(void)
+/* Only populated rows need controls. Reuse the oldest row once the list is full. */
+static void display_activity(ActivityRow *row, const ActivityEntry *entry)
 {
     wchar_t time[80];
-    for (int i = 0; i < ACTIVITY_ROWS; i++)
+    time_format_local(entry->time.ticks, L"MMM d", L", ", L"h:mm tt", time, COUNTOF(time));
+    if (!row->time)
     {
-        ActivityRow *row = &W.activity_rows[i];
-        bool used = i < W.activity_count;
-        if (used)
-        {
-            time_format_local(W.activity[i].time.ticks, L"MMM d", L", ", L"h:mm tt", time, COUNTOF(time));
-            ui_set_text(row->time, time);
-            ui_set_text(row->application, W.activity[i].application);
-            ui_set_text(row->message, W.activity[i].message);
-        }
-        show(row->time, used);
-        show(row->application, used);
-        show(row->message, used);
+        HWND parent = W.panels[0].window;
+        row->time = ui_label(parent, time, FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
+        row->application = ui_label(parent, entry->application, FONT_CAPTION_STRONG, TEXT_PRIMARY, SURFACE_CARD);
+        row->message = ui_label(parent, entry->message, FONT_CAPTION, TEXT_PRIMARY, SURFACE_CARD);
     }
-    show(W.empty_activity, W.activity_count == 0);
-    request_layout();
+    else
+    {
+        ui_set_text(row->time, time);
+        ui_set_text(row->application, entry->application);
+        ui_set_text(row->message, entry->message);
+    }
 }
 
 static void add_activity(const ActivityEntry *entry)
 {
     int keep = W.activity_count < ACTIVITY_ROWS ? W.activity_count : ACTIVITY_ROWS - 1;
-    memmove(&W.activity[1], &W.activity[0], sizeof(ActivityEntry) * (size_t)keep);
-    W.activity[0] = *entry;
+    ActivityRow row = W.activity_rows[keep];
+    memmove(&W.activity_rows[1], &W.activity_rows[0], sizeof(row) * (size_t)keep);
+    W.activity_rows[0] = row;
     W.activity_count = keep + 1;
-    refresh_activity();
+    display_activity(&W.activity_rows[0], entry);
+    show(W.empty_activity, false);
+    request_layout();
 }
 
 static void log_app_activity(const wchar_t *message, bool error)
@@ -318,31 +342,40 @@ static void log_app_activity(const wchar_t *message, bool error)
 
 /* ---- Layout ---- */
 
+/* A negative height means Windows chooses the closed height of a combo box. */
 static void place(Panel *panel, HWND control, int x, int y, int width, int height)
 {
+    LayoutBatch *batch = W.batch && W.batch->panel == panel ? W.batch : NULL;
+    if (batch && batch->failed) return;
     RECT current;
     POINT origin = { 0, 0 };
-    GetWindowRect(control, &current);
-    ClientToScreen(GetParent(control), &origin);
+    if (batch) origin = batch->origin;
+    else ClientToScreen(panel ? panel->window : W.window, &origin);
     y -= panel ? panel->scroll : 0;
-    if (current.left - origin.x == x && current.top - origin.y == y && current.right - current.left == width &&
-        current.bottom - current.top == height)
-        return;
-    /* Windows would otherwise move the control's picture along with it. Several controls move in one pass,
-       so a picture can already have another control's drawn over it; each one is redrawn instead. */
-    SetWindowPos(control, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    bool combo = height < 0;
+    if (GetWindowRect(control, &current))
+    {
+        int actual = current.bottom - current.top;
+        if (combo) y += (S(32) - actual) / 2;
+        if ((combo || actual == height) && current.left - origin.x == x && current.top - origin.y == y &&
+            current.right - current.left == width) return;
+    }
+    if (combo) height = S(400);
+
+    /* Avoid copying pixels that overlap another control being moved. */
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+    if (!batch) SetWindowPos(control, NULL, x, y, width, height, flags);
+    else
+    {
+        if (!batch->moves) batch->moves = BeginDeferWindowPos(160);
+        if (batch->moves) batch->moves = DeferWindowPos(batch->moves, control, NULL, x, y, width, height, flags);
+        if (!batch->moves) batch->failed = true;
+    }
 }
 
-/* A drop-down list decides its own height; the height passed here only bounds its list. */
 static void place_combo(Panel *panel, HWND combo, int x, int y, int width)
 {
-    RECT current;
-    POINT origin = { 0, 0 };
-    GetWindowRect(combo, &current);
-    ClientToScreen(GetParent(combo), &origin);
-    y += (S(32) - (current.bottom - current.top)) / 2;
-    if (current.left - origin.x == x && current.top - origin.y == y - panel->scroll && current.right - current.left == width) return;
-    SetWindowPos(combo, NULL, x, y - panel->scroll, width, S(400), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    place(panel, combo, x, y, width, -1);
 }
 
 /* Places a label wrapped to a width. Returns the height used, which is 0 for a hidden or empty label. */
@@ -697,6 +730,26 @@ static void update_scroll_bar(Panel *panel)
     SetScrollInfo(panel->window, SB_VERT, &info, TRUE);
 }
 
+/* Batch sibling moves for this panel only. Nested layouts restore their parent
+   batch. If Windows discards the batch, repeat once using SetWindowPos. */
+static void layout_children(Panel *panel, int width, int index)
+{
+    LayoutBatch batch = { panel };
+    LayoutBatch *previous = W.batch;
+    W.batch = ClientToScreen(panel->window, &batch.origin) ? &batch : NULL;
+    for (;;)
+    {
+        panel->decor_count = 0;
+        if (index == 0) layout_updates(panel, width);
+        else layout_settings(panel, width);
+        W.batch = NULL;
+        if (!batch.failed && (!batch.moves || EndDeferWindowPos(batch.moves))) break;
+        batch.failed = false;
+        batch.moves = NULL;
+    }
+    W.batch = previous;
+}
+
 static void layout_panel(int index)
 {
     Panel *panel = &W.panels[index];
@@ -707,20 +760,32 @@ static void layout_panel(int index)
     int scroll_before = panel->scroll;
     for (int pass = 0; pass < 2; pass++)
     {
-        panel->decor_count = 0;
-        if (index == 0) layout_updates(panel, client.right);
-        else layout_settings(panel, client.right);
+        layout_children(panel, client.right, index);
         int limit = maximum(panel->content_height - client.bottom, 0);
         if (panel->scroll <= limit) break;
         panel->scroll = limit;      /* the content became shorter than the scroll position */
     }
     /* The cards are drawn at their place minus the scroll position, so a changed position moves them too. */
-    if (panel->scroll != scroll_before || panel->decor_count != panel->previous_count ||
-        memcmp(panel->decor, panel->previous, sizeof(Decor) * (size_t)panel->decor_count) != 0)
+    if (panel->scroll != scroll_before || panel->decor_count != panel->previous_count)
     {
         memcpy(panel->previous, panel->decor, sizeof(Decor) * (size_t)panel->decor_count);
         panel->previous_count = panel->decor_count;
         InvalidateRect(panel->window, NULL, TRUE);
+    }
+    else
+    {
+        /* A new status dot only needs the old and new bounds, plus antialiasing. */
+        for (int i = 0; i < panel->decor_count; i++)
+        {
+            Decor *old = &panel->previous[i], *now = &panel->decor[i];
+            if (!memcmp(now, old, sizeof(*now))) continue;
+            RECT bounds;
+            UnionRect(&bounds, &old->rect, &now->rect);
+            OffsetRect(&bounds, 0, -panel->scroll);
+            InflateRect(&bounds, 1, 1);
+            *old = *now;
+            InvalidateRect(panel->window, &bounds, TRUE);
+        }
     }
     update_scroll_bar(panel);
 }
@@ -979,8 +1044,6 @@ static void load_timing(const TimingControls *controls)
     SendMessageW(controls->mode, CB_SETCURSEL, timing->mode == SCHEDULE_DAILY ? 1 : 0, 0);
     SendMessageW(controls->interval_unit, CB_SETCURSEL, timing->interval_unit, 0);
     show_interval(controls);
-    SendMessageW(controls->hour, CB_SETCURSEL, timing->daily_hour, 0);
-    SendMessageW(controls->minute, CB_SETCURSEL, timing->daily_minute, 0);
     for (int i = 0; i < 7; i++) set_checked(controls->days[i], (timing->daily_days >> i) & 1);
 }
 
@@ -996,10 +1059,46 @@ static void enable_timing(const TimingControls *controls, bool enabled)
     for (int i = 0; i < 7; i++) enable(controls->days[i], enabled);
 }
 
+/* The list has its own themed scrollbar. Fill it once while closed, without
+   repainting for every insertion. An incomplete list retries on the next refresh. */
+static void fill_time_choices(HWND combo, int count, int saved)
+{
+    if (SendMessageW(combo, CB_GETCOUNT, 0, 0) != 0) return;
+    COMBOBOXINFO info = { sizeof(info) };
+    HWND list = GetComboBoxInfo(combo, &info) ? info.hwndList : NULL;
+    if (list)
+    {
+        SetWindowTheme(list, L"", L"");
+        SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    }
+    SendMessageW(combo, CB_INITSTORAGE, count, 512);
+    int i;
+    for (i = 0; i < count; i++)
+    {
+        wchar_t item[32];
+        if (count == 24) str_fmt(item, COUNTOF(item), L"%d %s", i % 12 ? i % 12 : 12, i < 12 ? L"AM" : L"PM");
+        else str_fmt(item, COUNTOF(item), L":%02d", i);
+        if (SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)item) != i) break;
+    }
+    if (i == count) SendMessageW(combo, CB_SETCURSEL, saved, 0);
+    else SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    if (list)
+    {
+        SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+        ui_theme_scrollbars(list);
+    }
+}
+
 /* Shows the interval boxes, or the time and days, whichever the chosen way of timing uses. */
 static void show_timing_mode(const TimingControls *controls)
 {
     bool daily = SendMessageW(controls->mode, CB_GETCURSEL, 0, 0) == 1;
+    /* Before the first daily selection, read_timing retains the saved time. */
+    if (daily)
+    {
+        fill_time_choices(controls->hour, 24, controls->timing->daily_hour);
+        fill_time_choices(controls->minute, 60, controls->timing->daily_minute);
+    }
     show(controls->interval_label, !daily);
     show(controls->interval, !daily);
     show(controls->interval_down, !daily);
@@ -1097,7 +1196,7 @@ static bool save_preferences(bool save_connections, bool reviewed)
         else settings->next_run.has = false;
     }
     bool ok = reviewed ? store_save_reviewed(W.store, settings, error, COUNTOF(error))
-        : store_save(W.store, settings, error, COUNTOF(error));
+        : store_save_if_changed(W.store, settings, error, COUNTOF(error));
     if (ok) set_text(W.settings_status, L"Preferences saved.");
     else
     {
@@ -1147,11 +1246,11 @@ static void set_busy(bool is_busy)
     enable(W.schedule_toggle, !is_busy && !W.store->load_warning[0]);
     enable_timing(&W.schedule_timing, schedule);
     enable(W.elevate, !app_is_development() && connection_controls);
-    enable(W.startup, !app_is_development() && !is_busy);
+    enable(W.startup, !app_is_development() && connection_controls);
     for (int i = 0; i < APP_COUNT; i++)
     {
         W.rows[i].editable = !is_busy;
-        refresh_row(&W.rows[i]);
+        enable_row(&W.rows[i]);
     }
     refresh_schedule_text();
     refresh_app_update_controls();
@@ -1171,7 +1270,19 @@ static void post_copy(UINT message, WPARAM wparam, const void *data, size_t size
 
 static void on_result(void *context, const UpdateResult *result) { post_copy(WM_APP_RESULT, 0, result, sizeof(*result)); }
 static void on_activity(void *context, const ActivityEntry *entry) { post_copy(WM_APP_ACTIVITY, 0, entry, sizeof(*entry)); }
-static void on_busy(void *context, bool is_busy) { PostMessageW(W.window, WM_APP_BUSY, is_busy, 0); }
+static void on_busy(void *context, bool is_busy)
+{
+    /* start_run disables the controls before the next window message. */
+    if (!is_busy) PostMessageW(W.window, WM_APP_BUSY, 0, 0);
+}
+
+static void sync_busy(void)
+{
+    /* Completion can arrive from both the worker and the coordinator. */
+    bool current = busy();
+    if (current == W.rows[0].editable) set_busy(current);
+}
+
 static void on_summary(void *context, const wchar_t *summary, bool finished)
 {
     post_copy(WM_APP_SUMMARY, finished, summary, (wcslen(summary) + 1) * sizeof(wchar_t));
@@ -1182,6 +1293,7 @@ static DWORD WINAPI run_thread(LPVOID parameter)
     RunJob *job = parameter;
     int waiting = coordinator_execute(W.coordinator, &job->snapshot, job->install);
     PostMessageW(W.window, WM_APP_RUN_DONE, (WPARAM)waiting, job->scheduled);
+    SecureZeroMemory(job, sizeof(*job));
     free(job);
     return 0;
 }
@@ -1196,8 +1308,15 @@ static void start_run(bool install, bool scheduled)
         free(job);
         return;
     }
-    set_busy(true);
-    start_thread(run_thread, job);
+    /* The job has its own snapshot. Let I/O overlap the control updates. */
+    if (start_thread(run_thread, job, sizeof(*job))) set_busy(true);
+    else
+    {
+        InterlockedExchange(&W.coordinator->busy, 0);
+        set_busy(false);
+        if (scheduled) coordinator_schedule_finished(W.coordinator, 1);
+        show_summary(L"Check could not start", L"Windows could not start the update check. Try again.", NOTICE_ERROR);
+    }
 }
 
 static void run_updates(bool install)
@@ -1226,12 +1345,21 @@ typedef struct DiscoveryJob
     bool replace, has_radarr, has_sonarr, has_pulsarr_key, pulsarr_needs_key;
     wchar_t radarr_url[URLN], sonarr_url[URLN], radarr_key[KEYN], sonarr_key[KEYN], pulsarr_key[KEYN];
     KeyDiscovery radarr, sonarr, pulsarr_found;
+    StartupState startup;
+    wchar_t startup_error[200];
     PulsarrSetup pulsarr;
 } DiscoveryJob;
+
+static void show_startup_state(StartupState state, const wchar_t *error)
+{
+    set_checked(W.startup, state == STARTUP_ON);
+    if (state == STARTUP_UNKNOWN) set_text(W.settings_status, error);
+}
 
 static DWORD WINAPI discovery_thread(LPVOID parameter)
 {
     DiscoveryJob *job = parameter;
+    if (!job->replace) job->startup = startup_state(job->startup_error, COUNTOF(job->startup_error));
     check_pulsarr_setup(&job->pulsarr);
     job->pulsarr_needs_key = job->pulsarr.supported && pulsarr_requires_api_key(NULL);
     job->has_radarr = job->replace || str_blank(job->radarr_key);
@@ -1258,7 +1386,19 @@ static void refresh_detected_setup(bool replace_existing_keys)
     get_text(W.radarr_key, job->radarr_key, KEYN, false);
     get_text(W.sonarr_key, job->sonarr_key, KEYN, false);
     get_text(W.pulsarr_key, job->pulsarr_key, KEYN, false);
-    start_thread(discovery_thread, job);
+    if (!start_thread(discovery_thread, job, sizeof(*job)))
+    {
+        W.retrieving_keys = false;
+        ui_spinner_set(W.key_search_ring, false);
+        set_busy(busy());
+        if (!replace_existing_keys && !app_is_development())
+        {
+            wchar_t error[200] = L"";
+            StartupState state = startup_state(error, COUNTOF(error));
+            show_startup_state(state, error);
+        }
+        set_text(W.key_search_status, L"Windows could not start the setup check. Try Find API keys again.");
+    }
 }
 
 static bool apply_pulsarr_key(const KeyDiscovery *result, const wchar_t *original_key)
@@ -1311,6 +1451,7 @@ static void discovery_finished(DiscoveryJob *job)
     wchar_t error[MSGN], text[160];
     int filled = 0;
     bool saved = true;
+    if (!job->replace) show_startup_state(job->startup, job->startup_error);
     if (apply_discovered_key(APP_RADARR, job->has_radarr ? &job->radarr : NULL, W.radarr_url, W.radarr_key, W.radarr_key_status,
             job->radarr_url, job->radarr_key))
         filled++;
@@ -1360,7 +1501,12 @@ static void find_pulsarr_key(void)
     set_text(W.pulsarr_key_status, L"Looking in Pulsarr's database on this PC...");
     PulsarrKeyJob *job = xalloc(sizeof(PulsarrKeyJob));
     get_text(W.pulsarr_key, job->original_key, KEYN, false);
-    start_thread(pulsarr_key_thread, job);
+    if (!start_thread(pulsarr_key_thread, job, sizeof(*job)))
+    {
+        W.retrieving_keys = false;
+        set_busy(busy());
+        set_text(W.pulsarr_key_status, L"Windows could not start the search. Try Find key again.");
+    }
 }
 
 static void pulsarr_key_finished(PulsarrKeyJob *job)
@@ -1432,7 +1578,13 @@ static void check_app_update(bool automatic)
     set_text(W.app_update_status, L"Checking for a new version...");
     UpdateCheckJob *job = xalloc(sizeof(UpdateCheckJob));
     job->automatic = automatic;
-    start_thread(update_check_thread, job);
+    if (!start_thread(update_check_thread, job, sizeof(*job)))
+    {
+        W.app_update_busy = false;
+        W.next_app_update_attempt = time_now() + TICKS_PER_HOUR;
+        refresh_app_update_controls();
+        set_text(W.app_update_status, L"Windows could not start the update check. Try again.");
+    }
 }
 
 static void maybe_install_app_update(void)
@@ -1543,7 +1695,8 @@ static void install_app_update(bool automatic)
     job->automatic = automatic;
     job->info = W.app_update;
     str_copy(job->data_directory, COUNTOF(job->data_directory), W.store->data_directory);
-    start_thread(update_download_thread, job);
+    if (!start_thread(update_download_thread, job, sizeof(*job)))
+        app_update_failed(L"Windows could not start the download. Try again.", automatic);
 }
 
 static void app_update_failed(const wchar_t *reason, bool automatic)
@@ -1582,7 +1735,7 @@ static void start_app_installer(void)
 {
     wchar_t error[MSGN];
     if (cancel_app_install(W.installer_path)) return;
-    if (!self_update_start_installer(W.installer_path, W.app_update.sha256, W.install_in_tray, error, COUNTOF(error)))
+    if (!self_update_prepare(W.installer_path, W.app_update.sha256, W.install_in_tray, INSTALL_LOCK, error, COUNTOF(error)))
     {
         app_update_failed(error, false);
         return;
@@ -2024,7 +2177,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         free((void *)lparam);
         return 0;
     case WM_APP_BUSY:
-        if (!W.exiting) set_busy(wparam != 0);
+        if (!W.exiting) sync_busy();
         return 0;
     case WM_APP_SUMMARY:
         if (!W.exiting) show_summary(wparam ? L"Latest result" : L"Working on your applications", (const wchar_t *)lparam, NOTICE_INFO);
@@ -2032,9 +2185,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         return 0;
     case WM_APP_RUN_DONE:
         if (W.exiting) return 0;
-        if (lparam) coordinator_schedule_finished(W.coordinator, (int)wparam);
-        set_busy(busy());
-        refresh_schedule_text();
+        if (lparam)
+        {
+            coordinator_schedule_finished(W.coordinator, (int)wparam);
+            refresh_schedule_text();
+        }
+        sync_busy();
         return 0;
     case WM_APP_DISCOVERY:
         if (!W.exiting) discovery_finished((DiscoveryJob *)lparam);
@@ -2134,12 +2290,6 @@ static void create_updates_tab(HWND parent)
     W.activity_title = label(parent, L"Recent activity", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
     W.open_logs = ui_button(parent, ID_OPEN_LOGS, L"Open log folder", BUTTON_STANDARD, SURFACE_PAGE);
     W.empty_activity = label(parent, L"Your checks and update results will appear here.", FONT_BODY, TEXT_SECONDARY, SURFACE_CARD);
-    for (int i = 0; i < ACTIVITY_ROWS; i++)
-    {
-        W.activity_rows[i].time = label(parent, L"", FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        W.activity_rows[i].application = label(parent, L"", FONT_CAPTION_STRONG, TEXT_PRIMARY, SURFACE_CARD);
-        W.activity_rows[i].message = label(parent, L"", FONT_CAPTION, TEXT_PRIMARY, SURFACE_CARD);
-    }
 }
 
 static void create_timing(TimingControls *controls, HWND parent, ScheduleTiming *timing, int first_id)
@@ -2163,16 +2313,6 @@ static void create_timing(TimingControls *controls, HWND parent, ScheduleTiming 
     controls->time_label = label(parent, L"Local time", FONT_BODY, TEXT_PRIMARY, card);
     controls->hour = ui_combo(parent, first_id + TIMING_HOUR);
     controls->minute = ui_combo(parent, first_id + TIMING_MINUTE);
-    for (int i = 0; i < 24; i++)
-    {
-        str_fmt(item, COUNTOF(item), L"%d %s", i % 12 ? i % 12 : 12, i < 12 ? L"AM" : L"PM");
-        SendMessageW(controls->hour, CB_ADDSTRING, 0, (LPARAM)item);
-    }
-    for (int i = 0; i < 60; i++)
-    {
-        str_fmt(item, COUNTOF(item), L":%02d", i);
-        SendMessageW(controls->minute, CB_ADDSTRING, 0, (LPARAM)item);
-    }
     /* The days in the order and with the names of the user's region. Windows counts them from Monday. */
     controls->days_label = label(parent, L"On these days", FONT_BODY, TEXT_PRIMARY, card);
     for (int i = 0; i < 7; i++)
@@ -2317,9 +2457,6 @@ static void load_controls(void)
     SetWindowTextW(W.sonarr_url, program(APP_SONARR)->server_url);
     SetWindowTextW(W.sonarr_key, program(APP_SONARR)->api_key);
     SetWindowTextW(W.pulsarr_key, program(APP_PULSARR)->api_key);
-    StartupState startup = startup_state(text, COUNTOF(text));
-    set_checked(W.startup, startup == STARTUP_ON);
-    if (startup == STARTUP_UNKNOWN) ui_set_text(W.settings_status, text);
 #ifdef MCU_DEV
     info_open(&W.administrator, false);
     set_text(W.settings_status, L"Development copy. Checks only, including scheduled runs.");
@@ -2327,8 +2464,11 @@ static void load_controls(void)
     info_open(&W.administrator, !is_administrator());
 #endif
 
-    W.activity_count = store_read_recent_activity(W.store, W.activity, ACTIVITY_ROWS);
-    refresh_activity();
+    ActivityEntry *entries = xmalloc(ACTIVITY_ROWS * sizeof(*entries));
+    W.activity_count = store_read_recent_activity(W.store, entries, ACTIVITY_ROWS);
+    for (int i = 0; i < W.activity_count; i++) display_activity(&W.activity_rows[i], &entries[i]);
+    free(entries);
+    show(W.empty_activity, W.activity_count == 0);
 }
 
 bool main_window_create(HINSTANCE instance, AppSettings *settings, SettingsStore *store, Coordinator *coordinator,
@@ -2379,6 +2519,8 @@ bool main_window_create(HINSTANCE instance, AppSettings *settings, SettingsStore
         SetWindowLongPtrW(panel, GWLP_USERDATA, i);
         W.panels[i].window = panel;
     }
+    /* New controls pick up the selected theme as they are created. */
+    apply_theme();
     create_updates_tab(W.panels[0].window);
     create_settings_tab(W.panels[1].window);
     W.next_run_text = label(W.window, L"Schedule is off", FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
@@ -2391,9 +2533,9 @@ bool main_window_create(HINSTANCE instance, AppSettings *settings, SettingsStore
     CoordinatorEvents events = { NULL, on_result, on_activity, on_busy, on_summary };
     coordinator->events = events;
     W.initializing = false;
-    apply_theme();
     refresh_preferences();
-    set_busy(busy());
+    /* Discovery posts its results back after the first layout and paint. */
+    refresh_detected_setup(false);
     if (store->load_warning[0]) show_summary(L"Review your settings", store->load_warning, NOTICE_WARNING);
 
     /* Size the window for the display it opened on, without spilling off a small screen. */
@@ -2414,8 +2556,6 @@ bool main_window_create(HINSTANCE instance, AppSettings *settings, SettingsStore
         UpdateWindow(W.window);
     }
     SetTimer(W.window, TIMER_SCHEDULE, 30000, NULL);
-    refresh_schedule_text();
-    refresh_detected_setup(false);
     return true;
 }
 

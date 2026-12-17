@@ -32,8 +32,23 @@ void *xmalloc(size_t size);
 void *xrealloc(void *block, size_t size);
 wchar_t *xwcsdup(const wchar_t *text);
 
-typedef struct Arena { struct ArenaBlock *head; } Arena;
-void *arena_alloc(Arena *arena, size_t size);
+/* On Windows x64 the heap and each payload start on a 16-byte boundary. */
+typedef struct ArenaBlock
+{
+    _Alignas(16) struct ArenaBlock *next;
+    size_t used, cap;
+} ArenaBlock;
+typedef struct Arena { ArenaBlock *head; } Arena;
+void *arena_grow(Arena *arena, size_t size);
+static inline void *arena_alloc(Arena *arena, size_t size)
+{
+    size = (size + 15) & ~(size_t)15;
+    ArenaBlock *block = arena->head;
+    if (!block || block->cap - block->used < size) return arena_grow(arena, size);
+    void *result = (char *)(block + 1) + block->used;
+    block->used += size;
+    return result;
+}
 void arena_free(Arena *arena);
 
 /* ---- Strings. Every copy truncates rather than overflowing. ---- */
@@ -59,6 +74,9 @@ void sb_append_n(StrBuf *sb, const wchar_t *text, size_t count);
 void sb_append_ch(StrBuf *sb, wchar_t ch);
 void sb_appendf(StrBuf *sb, const wchar_t *format, ...);
 
+/* Strict document decoding. The destination has room for length + 1 UTF-16 units. */
+size_t decode_utf8_strict(const char *text, size_t length, wchar_t *dst);
+bool valid_utf16(const wchar_t *text, size_t length);
 wchar_t *utf8_to_wide(const char *text, int length);          /* length -1: NUL terminated */
 char *wide_to_utf8(const wchar_t *text, size_t *length);      /* length may be NULL */
 
@@ -66,7 +84,7 @@ char *wide_to_utf8(const wchar_t *text, size_t *length);      /* length may be N
 typedef enum { FR_OK, FR_MISSING, FR_TOO_LARGE, FR_ERROR } FileRead;
 FileRead file_read_all(const wchar_t *path, size_t max_bytes, char **data, size_t *length);
 bool file_write_all(const wchar_t *path, const void *data, size_t length);
-bool file_append(const wchar_t *path, const void *data, size_t length);
+bool file_append_rotated(const wchar_t *path, const wchar_t *previous, const void *data, size_t length, size_t limit);
 bool file_exists(const wchar_t *path);
 bool dir_exists(const wchar_t *path);
 bool dir_create(const wchar_t *path);
