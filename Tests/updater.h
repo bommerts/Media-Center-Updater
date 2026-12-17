@@ -412,6 +412,8 @@ typedef struct SettingsStore
     wchar_t data_directory[PATHN];
     wchar_t load_warning[256];      /* empty when the last load had nothing to report */
     CRITICAL_SECTION lock;
+    unsigned char saved_input_hash[32], saved_file_hash[32];
+    size_t saved_size;
 } SettingsStore;
 
 void store_init(SettingsStore *store, const wchar_t *data_directory);   /* NULL uses the app's data folder */
@@ -419,13 +421,14 @@ void store_destroy(SettingsStore *store);
 void store_load(SettingsStore *store, AppSettings *settings);
 /* API keys are encrypted for the current Windows user. On failure `error` says why. */
 bool store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap);
+bool store_save_if_changed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap);
 /* Only the user's explicit Save connections action can replace unreadable settings. */
 bool store_save_reviewed(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap);
 bool store_log(SettingsStore *store, const ActivityEntry *entry);
 /* The most recent entries, newest first. Returns how many were read. */
 int store_read_recent_activity(SettingsStore *store, ActivityEntry *entries, int max_entries);
 
-/* Runs checks and installs one app at a time, and keeps the schedule. */
+/* Independent checks can overlap. Install runs process one app at a time. */
 
 /* Callbacks may arrive on the thread that runs the scan. */
 typedef struct CoordinatorEvents
@@ -444,6 +447,7 @@ typedef struct Coordinator
     UpdateProvider provider;
     CoordinatorEvents events;
     volatile LONG busy;
+    bool parallel_checks;       /* enable only for a thread-safe check callback */
 } Coordinator;
 
 /* The monitored apps as they were when a run began, so later edits only affect the next run. */
@@ -579,5 +583,8 @@ _Static_assert(sizeof(ProgramSettings) == 6376 && offsetof(ProgramSettings, api_
 _Static_assert(sizeof(AppSettings) == 32056 && offsetof(AppSettings, programs) == 168, "AppSettings layout");
 _Static_assert(sizeof(UpdateResult) == 6768 && offsetof(UpdateResult, message) == 392, "UpdateResult layout");
 _Static_assert(sizeof(ActivityEntry) == 2208 && offsetof(ActivityEntry, is_error) == 2200, "ActivityEntry layout");
-_Static_assert(sizeof(Coordinator) == 96 && offsetof(Coordinator, busy) == 88, "Coordinator layout");
-_Static_assert(sizeof(SettingsStore) == 2600 && offsetof(SettingsStore, lock) == 2560, "SettingsStore layout");
+_Static_assert(sizeof(Coordinator) == 96 && offsetof(Coordinator, busy) == 88 &&
+    offsetof(Coordinator, parallel_checks) == 92, "Coordinator layout");
+_Static_assert(sizeof(SettingsStore) == 2672 && offsetof(SettingsStore, lock) == 2560 &&
+    offsetof(SettingsStore, saved_input_hash) == 2600 && offsetof(SettingsStore, saved_file_hash) == 2632 &&
+    offsetof(SettingsStore, saved_size) == 2664, "SettingsStore layout");

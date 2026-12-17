@@ -87,9 +87,9 @@ Uninstall **Media Center Updater** from Windows **Settings > Apps > Installed ap
 
 ## Use
 
-1. **Check for updates** checks every monitored program without installing anything.
+1. **Check for updates** checks monitored programs at the same time without installing anything. The updater reports results in the saved program order, even when another app responds first.
 2. Review each program's **Monitor** and **Automatic install** switches. Both are on by default.
-3. **Check & install** checks and immediately applies eligible updates, respecting each program's Automatic install switch.
+3. **Check & install** works through one program at a time. It checks and applies eligible updates according to each program's Automatic install switch.
 4. Optional: turn on **Start with Windows when I sign in**. This creates a Task Scheduler task for the current Windows user that starts the updater in the tray with administrator rights, so there is no elevation prompt at each sign-in. Use this option rather than a shortcut in the Startup folder. It runs after sign-in, not before.
 5. Optional: turn on **Scheduled updates** and choose when to check. **At regular intervals** repeats every so many minutes, hours or days, from 15 minutes to 30 days. **At a set time** runs at one local time on the days of the week you check, such as every day at 3 AM or only on Sundays. Scheduled runs install updates for monitored programs that have Automatic install turned on. The schedule is off by default.
 6. **Settings > Wait while apps are in use** is on by default. The updater checks activity again just before installation. If the app is busy, a scheduled run retries in about 30 minutes or at the next scheduled check, whichever comes first. If the check fails or the response is incomplete, the update waits and the updater shows why. Uncheck an app to update it even while it is busy. Pulsarr requires sign-in by default, so this check needs a Pulsarr API key. The updater reads one from Pulsarr's database on this PC by itself. A **Pulsarr API key** box with a **Find key** button appears only when a key is needed. If Pulsarr has no key yet, create one in Pulsarr under **Utilities > API Keys**, then click **Find key**.
@@ -159,7 +159,7 @@ The development copy in `build\dev` can run alongside an installed copy. It chec
 
 ### Tests
 
-`Tests\tests.c` runs the same assembly code as the app. It checks scheduling, encrypted settings, log rotation, update eligibility, activity checks, safe restarts, service recovery and self-updates. It also exercises memory operations, Unicode, malformed responses and interrupted downloads. Short-lived test processes stand in for installers. The default test run never installs updates or contacts live media apps.
+`Tests\tests.c` runs the same assembly code as the app. It checks scheduling, encrypted settings, log rotation, update eligibility, activity checks, safe restarts, service recovery and self-updates. It verifies that independent checks overlap, installations stay sequential and automatic saves skip a write only when both the preferences and the file still match. It also exercises memory operations, Unicode, malformed responses and interrupted downloads. Short-lived test processes stand in for installers. The default test run never installs updates or contacts live media apps.
 
 The test program can also look at the PC it runs on without changing anything: `tests.exe --inspect-local` checks each app for updates, `--inspect-usage` asks whether each app is busy, `--inspect-pulsarr-key` looks for Pulsarr's API key (it never prints the key), and `--inspect-self-update 0.1.0` finds, downloads and verifies this app's latest release as if version 0.1.0 were installed, without running it.
 
@@ -173,6 +173,8 @@ cmake.exe --build build\release --target benchmark
 ```
 
 `Tests\benchmark.c` reports nanoseconds per operation as CSV. It checks each result and times only the work after warm-up. Cases cover a simulated Radarr check, a release manifest, 64 Plex sessions, XML, two version strings, five app settings and the last 30 of 9,000 activity entries. It uses temporary files and makes no network requests.
+
+Run `.\build\release\benchmark.exe --checks` to compare sequential and parallel checks in the same build. It simulates two responses each from Radarr and Sonarr, with a 50 ms wait per response. It verifies all four requests and both results, then reports the average of eight runs per mode. This measures the update logic and activity logging. It excludes window drawing, real network delays and installation.
 
 For a comparison with the original C version, build commit `06e661d8` in Release mode in a separate directory. Link the same benchmark object against its `core.lib` and the Windows libraries listed in that revision's CMake file. Alternate the two runs and compare medians. These timings exclude internet delays and installer time.
 

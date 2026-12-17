@@ -764,6 +764,54 @@ static void test_http(void)
 }
 
 
+static void test_unchanged_preferences(void)
+{
+    SettingsStore store;
+    wchar_t path[PATHN], temp[PATHN], error[MSGN];
+    AppSettings *s = xalloc(sizeof(*s));
+    settings_defaults(s);
+    str_copy(s->programs[APP_RADARR].api_key, KEYN, L"offline-test");
+    make_store(&store, L"unchanged");
+    sub_path(path, PATHN, store.data_directory, L"settings.json");
+    sub_path(temp, PATHN, store.data_directory, L"settings.json.tmp");
+    check(store_save_if_changed(&store, s, error, MSGN) && file_exists(path),
+        L"The first automatic save always writes the settings file");
+
+    /* Prevent a replacement so an unnecessary write cannot go unnoticed. */
+    HANDLE deny = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    check(deny != INVALID_HANDLE_VALUE && store_save_if_changed(&store, s, error, MSGN),
+        L"Unchanged preferences need no temporary file");
+    check(!store_save_reviewed(&store, s, error, MSGN),
+        L"An explicit save still checks that settings can be written");
+    s->programs[APP_RADARR].api_key[0] = L'X';
+    check(!store_save_if_changed(&store, s, error, MSGN) && !store_save_if_changed(&store, s, error, MSGN),
+        L"An edited API key requires a write even when the previous attempt failed");
+    s->programs[APP_RADARR].api_key[0] = L'o';
+    s->app_update_timing.daily_minute = 33;
+    check(!store_save_if_changed(&store, s, error, MSGN), L"A schedule edit requires a write");
+    s->app_update_timing.daily_minute = 0;
+
+    char *data;
+    size_t length;
+    check(file_read_all(path, 1 << 20, &data, &length) == FR_OK && strstr(data, "Dark"),
+        L"Read the saved theme before simulating an external edit");
+    memcpy(strstr(data, "Dark"), "Test", 4);
+    write_text(path, data);
+    xfree(data);
+    check(!store_save_if_changed(&store, s, error, MSGN), L"A same-size file edit invalidates the last save");
+    check(DeleteFileW(path) && !store_save_if_changed(&store, s, error, MSGN),
+        L"A missing settings file cannot count as saved");
+    CloseHandle(deny);
+    check(store_save_if_changed(&store, s, error, MSGN) && file_exists(path),
+        L"An automatic save retries when the destination becomes writable");
+    write_text(path, "{ broken");
+    store_load(&store, s);
+    check(store.load_warning[0] && !store_save_if_changed(&store, s, error, MSGN),
+        L"A load warning still requires explicit review");
+    store_destroy(&store);
+    xfree(s);
+}
+
 static void test_settings(void)
 {
     AppSettings *defaults = xalloc(sizeof(AppSettings)), *loaded = xalloc(sizeof(AppSettings));
@@ -963,6 +1011,86 @@ static void test_settings(void)
     store_destroy(&upgrade);
     xfree(defaults);
     xfree(loaded);
+}
+
+typedef struct
+{
+    HANDLE first, second;
+    DWORD caller;
+    bool serial;
+    volatile LONG calls[APP_COUNT], overlapped, background;
+} CheckProbe;
+
+static CallStatus probe_check(void *context, const ProgramSettings *program, ULONGLONG deadline, UpdateResult *result)
+{
+    CheckProbe *probe = context;
+    ApplicationId id = program->id;
+    InterlockedIncrement(&probe->calls[id]);
+    if (GetCurrentThreadId() != probe->caller) InterlockedIncrement(&probe->background);
+    result_set(result, id, STATE_UP_TO_DATE, L"1.0", L"1.0", L"Current");
+    if (probe->serial) return CALL_OK;
+
+    /* The two checks must be in progress together. A sequential implementation
+       fails the assertion without relying on how quickly the machine runs. */
+    if (id == APP_RADARR || id == APP_SONARR)
+    {
+        SetEvent(id == APP_RADARR ? probe->first : probe->second);
+        if (WaitForSingleObject(id == APP_RADARR ? probe->second : probe->first, 5000) == WAIT_OBJECT_0)
+            InterlockedIncrement(&probe->overlapped);
+    }
+    if (id == APP_SONARR || id == APP_PLEX)
+    {
+        str_copy(result->message, MSGN, L"Private provider details");
+        return id == APP_SONARR ? CALL_TIMED_OUT : CALL_FAILED;
+    }
+    return CALL_OK;
+}
+
+static void test_parallel_checks(void)
+{
+    const ApplicationId order[] = { APP_RADARR, APP_SONARR, APP_PULSARR, APP_PLEX, APP_SABNZBD };
+    AppSettings *settings = xalloc(sizeof(*settings));
+    Recorder *recorder = xalloc(sizeof(*recorder));
+    SettingsStore store;
+    Coordinator coordinator;
+    CheckProbe probe = { 0 };
+    probe.caller = GetCurrentThreadId();
+    probe.first = CreateEventW(NULL, TRUE, FALSE, NULL);
+    probe.second = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(probe.first && probe.second, L"Prepare independent app checks");
+    only(settings, APP_COUNT, order);
+    make_store(&store, L"parallel");
+    UpdateProvider provider = { &probe, probe_check, NULL, NULL };
+    coordinator_init(&coordinator, settings, &store, provider);
+    check(!coordinator.parallel_checks, L"Providers opt into concurrent checks");
+    coordinator.parallel_checks = true;
+    coordinator.events.context = recorder;
+    coordinator.events.result_changed = record_result;
+    coordinator_run(&coordinator, false);
+    check(probe.overlapped == 2 && !coordinator_is_busy(&coordinator),
+        L"Independent checks overlap and the coordinator waits for all results");
+    bool ordered = recorder->count == 2 * APP_COUNT;
+    for (int i = 0; i < APP_COUNT && ordered; ++i)
+    {
+        UpdateResult *start = &recorder->results[i * 2], *end = start + 1;
+        bool failed = order[i] == APP_SONARR || order[i] == APP_PLEX;
+        ordered = probe.calls[order[i]] == 1 && start->id == order[i] && start->state == STATE_CHECKING &&
+            end->id == order[i] && end->state == (failed ? STATE_ERROR : STATE_UP_TO_DATE) &&
+            !wcsstr(end->message, L"Private");
+    }
+    check(ordered && wcsstr(recorder->results[3].message, L"timed out"),
+        L"Each result is reported once in settings order with safe timeout and failure messages");
+    probe.serial = true;
+    probe.background = 0;
+    coordinator_run(&coordinator, true);
+    bool serial = probe.background == 0;
+    for (int i = 0; i < APP_COUNT; ++i) serial = serial && probe.calls[i] == 2;
+    check(serial, L"Install runs check one app at a time on the run thread");
+    CloseHandle(probe.first);
+    CloseHandle(probe.second);
+    store_destroy(&store);
+    xfree(recorder);
+    xfree(settings);
 }
 
 static void test_coordinator(void)
@@ -1868,8 +1996,10 @@ int wmain(int argc, wchar_t **argv)
     test_runtime();
     test_input_boundaries();
     test_http();
+    test_unchanged_preferences();
     test_settings();
     test_activity_order();
+    test_parallel_checks();
     test_coordinator();
     test_discovery();
     test_usage();

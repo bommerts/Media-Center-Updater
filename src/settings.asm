@@ -3,11 +3,13 @@
 ; scheduling until an explicit save. Read the activity log from its tail.
 include native.inc
 
+EXTERN BCryptHash:PROC
 EXTERN CryptProtectData:PROC
 EXTERN CryptUnprotectData:PROC
 EXTERN app_data_directory:PROC
 EXTERN app_name:PROC
 EXTERN check_stack_cookie:PROC
+EXTERN compare_bytes:PROC
 EXTERN decode_utf8_strict:PROC
 EXTERN dir_create:PROC
 EXTERN dto_format:PROC
@@ -538,7 +540,7 @@ store_init PROC FRAME
     .endprolog
     mov      rdi, rdx
     mov      rsi, rcx
-    mov      r8d, 2600
+    mov      r8d, STORE_BYTES
     xor      edx, edx
     call     fill_bytes
     mov      edx, 1024
@@ -553,7 +555,7 @@ L_do_app_data_directory:
 L_do_dir_create:
     mov      rcx, rsi
     call     dir_create
-    add      rsi, 2560
+    add      rsi, STORE_LOCK
     mov      rcx, rsi
     add      rsp, 40
     pop      rdi
@@ -564,7 +566,7 @@ store_init ENDP
 
 ; store_destroy(SettingsStore *store)
 store_destroy PROC
-    add      rcx, 2560
+    add      rcx, STORE_LOCK
     db       48h                 ; REX.W marks a tail call for the Windows unwinder.
     jmp      qword ptr [__imp_DeleteCriticalSection]
 store_destroy ENDP
@@ -582,7 +584,8 @@ store_load PROC FRAME
     mov      rax, qword ptr [stack_cookie]
     xor      rax, rsp
     mov      qword ptr [rsp + 2112], rax
-    mov      word ptr [rcx + 2048], 0
+    mov      word ptr [rcx + STORE_WARNING], 0
+    mov      qword ptr [rcx + STORE_SAVED_SIZE], 0
     mov      rcx, rdx
     call     settings_defaults
     lea      r9, [s_settings_json]
@@ -636,7 +639,7 @@ L_do_settings_defaults:
     call     settings_defaults
     lea      r8, [s_settings_could_not_be_loaded_the_schedule_is_of]
 L_do_str_copy:
-    add      rsi, 2048
+    add      rsi, STORE_WARNING
     mov      edx, 256
     mov      rcx, rsi
     call     str_copy
@@ -1044,6 +1047,148 @@ L_cookie_error:
     int      3
 parse_settings ENDP
 
+; settings_hash(data, byte_count, digest) -> NTSTATUS
+settings_hash PROC PRIVATE FRAME
+    frame_space 56
+    .endprolog
+    mov      dword ptr [rsp + 48], 32
+    mov      qword ptr [rsp + 40], r8
+    mov      dword ptr [rsp + 32], edx
+    mov      r9, rcx
+    xor      r8d, r8d
+    xor      edx, edx
+    mov      ecx, 41h                     ; BCRYPT_SHA256_ALG_HANDLE
+    call     BCryptHash
+    add      rsp, 56
+    ret
+settings_hash ENDP
+
+; Called under the store lock, after the atomic replacement succeeds. Keep
+; no second plaintext copy of the keys. A zero size disables the shortcut.
+remember_save PROC PRIVATE FRAME
+    push_nv  rbx
+    push_nv  rsi
+    push_nv  rdi
+    frame_space 32
+    .endprolog
+    mov      rbx, rcx
+    mov      rsi, r8
+    mov      rdi, r9
+    mov      qword ptr [rbx + STORE_SAVED_SIZE], 0
+    cmp      rdi, 16777216                ; same bound as store_load
+    ja       finished
+    mov      rcx, rdx
+    mov      edx, SETTINGS_BYTES
+    lea      r8, [rbx + STORE_INPUT_HASH]
+    call     settings_hash
+    test     eax, eax
+    js       finished
+    mov      rcx, rsi
+    mov      rdx, rdi
+    lea      r8, [rbx + STORE_FILE_HASH]
+    call     settings_hash
+    test     eax, eax
+    js       finished
+    mov      qword ptr [rbx + STORE_SAVED_SIZE], rdi
+finished:
+    add      rsp, 32
+    pop      rdi
+    pop      rsi
+    pop      rbx
+    ret
+remember_save ENDP
+
+; Automatic UI saves may reuse a successful write only if both the settings
+; and the encrypted JSON still match. Any uncertainty takes the normal save
+; path. Explicit saves, recovery and scheduled writes always use that path.
+store_save_if_changed PROC FRAME
+    push_nv  r12
+    push_nv  rdi
+    push_nv  rsi
+    push_nv  rbp
+    push_nv  rbx
+    frame_space 2144
+    .endprolog
+    mov      rbx, rcx
+    mov      rsi, rdx
+    mov      rdi, r8
+    mov      rbp, r9
+    mov      rax, qword ptr [stack_cookie]
+    xor      rax, rsp
+    mov      qword ptr [rsp + 2128], rax
+    xor      r12d, r12d
+    lea      rcx, [rbx + STORE_LOCK]
+    call     qword ptr [__imp_EnterCriticalSection]
+    cmp      word ptr [rbx + STORE_WARNING], 0
+    jne      unlock
+    cmp      qword ptr [rbx + STORE_SAVED_SIZE], 0
+    je       unlock
+    mov      rcx, rsi
+    mov      edx, SETTINGS_BYTES
+    lea      r8, [rsp + 48]
+    call     settings_hash
+    test     eax, eax
+    js       unlock
+    lea      rcx, [rsp + 48]
+    lea      rdx, [rbx + STORE_INPUT_HASH]
+    mov      r8d, 32
+    call     compare_bytes
+    test     eax, eax
+    jne      unlock
+    lea      rcx, [rsp + 80]
+    mov      edx, 1024
+    mov      r8, rbx
+    lea      r9, [s_settings_json]
+    call     path_join
+    lea      rcx, [rsp + 80]
+    mov      rdx, qword ptr [rbx + STORE_SAVED_SIZE]
+    lea      r8, [rsp + 32]
+    lea      r9, [rsp + 40]
+    call     file_read_all
+    test     eax, eax
+    jne      free_json
+    mov      rdx, qword ptr [rsp + 40]
+    cmp      rdx, qword ptr [rbx + STORE_SAVED_SIZE]
+    jne      free_json
+    mov      rcx, qword ptr [rsp + 32]
+    lea      r8, [rsp + 48]
+    call     settings_hash
+    test     eax, eax
+    js       free_json
+    lea      rcx, [rsp + 48]
+    lea      rdx, [rbx + STORE_FILE_HASH]
+    mov      r8d, 32
+    call     compare_bytes
+    test     eax, eax
+    sete     r12b
+free_json:
+    mov      rcx, qword ptr [rsp + 32]
+    call     xfree
+unlock:
+    lea      rcx, [rbx + STORE_LOCK]
+    call     qword ptr [__imp_LeaveCriticalSection]
+    test     r12b, r12b
+    jne      saved
+    mov      rcx, rbx
+    mov      rdx, rsi
+    mov      r8, rdi
+    mov      r9, rbp
+    call     store_save
+    mov      r12b, al
+saved:
+    mov      rcx, qword ptr [rsp + 2128]
+    xor      rcx, rsp
+    call     check_stack_cookie
+    mov      eax, r12d
+    add      rsp, 2144
+    pop      rbx
+    pop      rbp
+    pop      rsi
+    pop      rdi
+    pop      r12
+    ret
+store_save_if_changed ENDP
+
 ; store_save(SettingsStore *store, const AppSettings *settings, wchar_t *error, size_t error_cap) -> bool
 store_save PROC FRAME
     frame_space 40
@@ -1077,8 +1222,8 @@ save_settings_file PROC PRIVATE FRAME
     mov      rax, qword ptr [stack_cookie]
     xor      rax, rsp
     mov      qword ptr [rsp + 17824], rax
-    lea      rbx, [rcx + 2048]
-    movzx    ecx, word ptr [rcx + 2048]
+    lea      rbx, [rcx + STORE_WARNING]
+    movzx    ecx, word ptr [rcx + STORE_WARNING]
     test     cx, cx
     sete     al
     or       al, r8b
@@ -1296,6 +1441,7 @@ L_do_sb_append_2:
     call     sb_append
     mov      r14, qword ptr [rsp + 17936]
 L_do_wide_to_utf8:
+    mov      qword ptr [rsp + 112], r15    ; validated settings for this write
     mov      rcx, qword ptr [rsp + 136]
     lea      rsi, [rsp + 128]
     mov      rdx, rsi
@@ -1313,7 +1459,7 @@ L_do_wide_to_utf8:
     mov      rcx, rbx
     mov      r9, rdi
     call     str_fmt
-    lea      r12, [rbp + 2560]
+    lea      r12, [rbp + STORE_LOCK]
     mov      rcx, r12
     call     qword ptr [__imp_EnterCriticalSection]
     mov      r8, qword ptr [rsi]
@@ -1355,6 +1501,11 @@ L_do_MoveFileExW:
     test     esi, esi
     je       L_do_DeleteFileW
 L_do_LeaveCriticalSection:
+    mov      rcx, rbp
+    mov      rdx, qword ptr [rsp + 112]
+    mov      r8, r15
+    mov      r9, qword ptr [rsp + 128]
+    call     remember_save
     mov      rcx, r12
     call     qword ptr [__imp_LeaveCriticalSection]
     mov      rcx, r15
@@ -1509,7 +1660,7 @@ store_log PROC FRAME
     mov      rcx, r15
     mov      r8, rsi
     call     path_join
-    add      rsi, 2560
+    add      rsi, STORE_LOCK
     mov      rcx, rsi
     call     qword ptr [__imp_EnterCriticalSection]
     mov      r9, qword ptr [r14]

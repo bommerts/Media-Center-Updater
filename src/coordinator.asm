@@ -1,6 +1,6 @@
 ; Run one scan at a time, enforce per-app preferences and persist the next scheduled run.
 ; The busy flag is acquired before copying monitored programs into a snapshot.
-; Only the worker uses that copy. The next scheduled time is saved before a run starts.
+; Workers read only that copy. The next scheduled time is saved before a run starts.
 include native.inc
 
 EXTERN app_name:PROC
@@ -22,8 +22,20 @@ EXTERN time_to_local:PROC
 EXTERN time_to_parts:PROC
 EXTERN xalloc:PROC
 EXTERN xfree:PROC
+EXTERN __imp_CloseThreadpoolWork:QWORD
+EXTERN __imp_CreateThreadpoolWork:QWORD
 EXTERN __imp_GetTickCount64:QWORD
+EXTERN __imp_SubmitThreadpoolWork:QWORD
+EXTERN __imp_WaitForThreadpoolWorkCallbacks:QWORD
 EXTERN stack_cookie:QWORD
+
+CHECK_WORK       EQU 0
+CHECK_PROVIDER   EQU 8
+CHECK_PROGRAM    EQU 16
+CHECK_STATUS     EQU 24
+CHECK_RESULT     EQU 32
+CHECK_BYTES      EQU CHECK_RESULT + RESULT_BYTES
+CHECK_TIMEOUT    EQU 120000
 
 .const
 align 16
@@ -416,6 +428,70 @@ L_return:
     ret
 coordinator_begin ENDP
 
+; The run thread checks the first app. At most APP_COUNT - 1 other checks can
+; overlap it. They only use their own result and the immutable run snapshot.
+; All UI notifications, logging and counters stay on the run thread in order.
+check_worker PROC PRIVATE FRAME
+    push_nv  rbx
+    frame_space 32
+    .endprolog
+    mov      rbx, rdx
+    call     qword ptr [__imp_GetTickCount64]
+    lea      r8, [rax + CHECK_TIMEOUT]
+    mov      rax, qword ptr [rbx + CHECK_PROVIDER]
+    mov      rcx, qword ptr [rax]
+    mov      rdx, qword ptr [rbx + CHECK_PROGRAM]
+    lea      r9, [rbx + CHECK_RESULT]
+    call     qword ptr [rax + 8]
+    mov      dword ptr [rbx + CHECK_STATUS], eax
+    add      rsp, 32
+    pop      rbx
+    ret
+check_worker ENDP
+
+queue_checks PROC PRIVATE FRAME
+    push_nv  r12
+    push_nv  rdi
+    push_nv  rsi
+    push_nv  rbp
+    push_nv  rbx
+    frame_space 32
+    .endprolog
+    lea      rsi, [rcx + 16]              ; UpdateProvider
+    mov      edi, dword ptr [rdx + SNAPSHOT_COUNT]
+    dec      edi
+    lea      rbp, [rdx + PROGRAM_BYTES]
+    imul     ecx, edi, CHECK_BYTES
+    call     xalloc
+    mov      r12, rax
+    mov      rbx, rax
+next_check:
+    mov      qword ptr [rbx + CHECK_PROVIDER], rsi
+    mov      qword ptr [rbx + CHECK_PROGRAM], rbp
+    lea      rcx, [check_worker]
+    mov      rdx, rbx
+    xor      r8d, r8d
+    call     qword ptr [__imp_CreateThreadpoolWork]
+    mov      qword ptr [rbx + CHECK_WORK], rax
+    test     rax, rax
+    je       check_inline                   ; let the run thread do this one
+    mov      rcx, rax
+    call     qword ptr [__imp_SubmitThreadpoolWork]
+check_inline:
+    add      rbp, PROGRAM_BYTES
+    add      rbx, CHECK_BYTES
+    dec      edi
+    jne      next_check
+    mov      rax, r12
+    add      rsp, 32
+    pop      rbx
+    pop      rbp
+    pop      rsi
+    pop      rdi
+    pop      r12
+    ret
+queue_checks ENDP
+
 ; coordinator_execute(Coordinator *coordinator, const RunSnapshot *snapshot, bool install_updates) -> int
 coordinator_execute PROC FRAME
     push_nv  r15
@@ -426,7 +502,7 @@ coordinator_execute PROC FRAME
     push_nv  rdi
     push_nv  rbp
     push_nv  rbx
-    frame_space 4376
+    frame_space 4392
     .endprolog
     mov      ebp, r8d
     mov      r12, rdx
@@ -434,6 +510,7 @@ coordinator_execute PROC FRAME
     mov      rax, qword ptr [stack_cookie]
     xor      rax, rsp
     mov      qword ptr [rsp + 4368], rax
+    mov      qword ptr [rsp + 4376], 0   ; work for snapshot entries 1 through count - 1
     mov      ecx, RESULT_BYTES
     call     xalloc
     mov      rdi, rax
@@ -454,6 +531,22 @@ coordinator_execute PROC FRAME
     cmp      dword ptr [r12 + SNAPSHOT_COUNT], 0
     jle      L_do_fill_bytes_3
     mov      byte ptr [rsp + 63], bpl
+    ; Install runs must check usage and install serially. Never prefetch a
+    ; result that could be stale by the time a preceding installer finishes.
+    test     bpl, bpl
+    jne      checks_ready
+    cmp      byte ptr [rsi + COORD_PARALLEL], 1
+    jne      checks_ready
+    mov      eax, dword ptr [r12 + SNAPSHOT_COUNT]
+    cmp      eax, 2
+    jb       checks_ready
+    cmp      eax, APP_COUNT
+    ja       checks_ready
+    mov      rcx, rsi
+    mov      rdx, r12
+    call     queue_checks
+    mov      qword ptr [rsp + 4376], rax
+checks_ready:
     mov      eax, 392
     mov      rcx, rdi
     add      rcx, rax
@@ -501,9 +594,33 @@ L_do_result_set:
     mov      rdx, rbx
     call     rax
 L_do_GetTickCount64:
+    mov      rbp, qword ptr [rsp + 4376]
+    test     rbp, rbp
+    je       direct_check
+    test     r15, r15
+    je       direct_check
+    lea      rax, [r15 - 1]
+    imul     rax, CHECK_BYTES
+    add      rbp, rax
+    mov      rcx, qword ptr [rbp + CHECK_WORK]
+    test     rcx, rcx
+    je       direct_check
+    xor      edx, edx
+    call     qword ptr [__imp_WaitForThreadpoolWorkCallbacks]
+    mov      rcx, qword ptr [rbp + CHECK_WORK]
+    call     qword ptr [__imp_CloseThreadpoolWork]
+    mov      eax, dword ptr [rbp + CHECK_STATUS]
+    test     eax, eax
+    jne      L_branch
+    mov      rcx, rdi
+    lea      rdx, [rbp + CHECK_RESULT]
+    mov      r8d, RESULT_BYTES
+    call     copy_bytes
+    jmp      L_test_coordinator_events_resul
+direct_check:
     mov      rbp, qword ptr [rsi + 24]
     call     qword ptr [__imp_GetTickCount64]
-    lea      r8, [rax + 120000]
+    lea      r8, [rax + CHECK_TIMEOUT]
     mov      rcx, qword ptr [rsi + 16]
     mov      rdx, r12
     mov      r9, rdi
@@ -774,6 +891,9 @@ L_do_write_activity_5:
     xor      r9d, r9d
     call     write_activity
 L_do_xfree:
+    ; Every submitted callback has been joined before its result was reported.
+    mov      rcx, qword ptr [rsp + 4376]
+    call     xfree
     mov      rcx, rdi
     call     xfree
     mov      rcx, rbx
@@ -793,7 +913,7 @@ L_return_waiting:
     cmp      rcx, rax
     jne      L_cookie_error
     mov      eax, ebp
-    add      rsp, 4376
+    add      rsp, 4392
     pop      rbx
     pop      rbp
     pop      rdi

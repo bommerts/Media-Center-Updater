@@ -104,9 +104,9 @@ s_crash_previous_log LABEL BYTE
 
 .data?
 align 16
-store db 2600 dup(?)
+store db STORE_BYTES dup(?)
 align 16
-settings db 32056 dup(?)
+settings db SETTINGS_BYTES dup(?)
 align 16
 providers db 296 dup(?)
 align 16
@@ -324,6 +324,8 @@ L_do_store_init:
     mov      r8, r14
     mov      r9, r15
     call     coordinator_init
+    ; The built-in provider has separate request and response state per app.
+    mov      byte ptr [r13 + COORD_PARALLEL], 1
     mov      dword ptr [rsp + 40], ebx
     mov      byte ptr [rsp + 32], bpl
     mov      rcx, rdi

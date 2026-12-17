@@ -57,7 +57,6 @@ EXTERN app_name:PROC
 EXTERN app_usage_description:PROC
 EXTERN check_pulsarr_setup:PROC
 EXTERN check_stack_cookie:PROC
-EXTERN compare_bytes:PROC
 EXTERN coordinator_begin:PROC
 EXTERN coordinator_compute_next_run:PROC
 EXTERN coordinator_execute:PROC
@@ -87,6 +86,7 @@ EXTERN startup_state:PROC
 EXTERN store_log:PROC
 EXTERN store_read_recent_activity:PROC
 EXTERN store_save:PROC
+EXTERN store_save_if_changed:PROC
 EXTERN store_save_reviewed:PROC
 EXTERN str_blank:PROC
 EXTERN str_cat:PROC
@@ -135,6 +135,7 @@ EXTERN xalloc:PROC
 EXTERN xfree:PROC
 EXTERN xmalloc:PROC
 EXTERN __imp_AppendMenuW:QWORD
+EXTERN __imp_BeginDeferWindowPos:QWORD
 EXTERN __imp_BeginPaint:QWORD
 EXTERN __imp_BitBlt:QWORD
 EXTERN __imp_ClientToScreen:QWORD
@@ -144,6 +145,7 @@ EXTERN __imp_CreateCompatibleDC:QWORD
 EXTERN __imp_CreatePopupMenu:QWORD
 EXTERN __imp_CreateThread:QWORD
 EXTERN __imp_CreateWindowExW:QWORD
+EXTERN __imp_DeferWindowPos:QWORD
 EXTERN __imp_DefWindowProcW:QWORD
 EXTERN __imp_DeleteDC:QWORD
 EXTERN __imp_DeleteFileW:QWORD
@@ -152,10 +154,12 @@ EXTERN __imp_DestroyMenu:QWORD
 EXTERN __imp_DestroyWindow:QWORD
 EXTERN __imp_DwmSetWindowAttribute:QWORD
 EXTERN __imp_EnableWindow:QWORD
+EXTERN __imp_EndDeferWindowPos:QWORD
 EXTERN __imp_EndPaint:QWORD
 EXTERN __imp_FillRect:QWORD
 EXTERN __imp_GetClassNameW:QWORD
 EXTERN __imp_GetClientRect:QWORD
+EXTERN __imp_GetComboBoxInfo:QWORD
 EXTERN __imp_GetCursorPos:QWORD
 EXTERN __imp_GetDpiForWindow:QWORD
 EXTERN __imp_GetFocus:QWORD
@@ -197,6 +201,7 @@ EXTERN __imp_SetViewportOrgEx:QWORD
 EXTERN __imp_SetWindowLongPtrW:QWORD
 EXTERN __imp_SetWindowLongW:QWORD
 EXTERN __imp_SetWindowPos:QWORD
+EXTERN __imp_SetWindowTheme:QWORD
 EXTERN __imp_SetWindowTextW:QWORD
 EXTERN __imp_ShellExecuteW:QWORD
 EXTERN __imp_ShowWindow:QWORD
@@ -204,6 +209,7 @@ EXTERN __imp_SystemParametersInfoW:QWORD
 EXTERN __imp_TaskDialog:QWORD
 EXTERN __imp_TrackPopupMenu:QWORD
 EXTERN __imp_UpdateWindow:QWORD
+EXTERN __imp_UnionRect:QWORD
 EXTERN stack_cookie:QWORD
 
 .const
@@ -1255,6 +1261,7 @@ win_elevate                             dq ?
 win_settings_status                     dq ?
 win_exit_button                         dq ?
 win_version_text                        dq ?
+win_batch                               dq ?
 
 .code
 
@@ -1515,10 +1522,10 @@ main_window_create PROC FRAME
     movups   xmm0, xmmword ptr [k_main_window_create_events]
     movups   xmmword ptr [rbx + 48], xmm0
     call     refresh_preferences
-    mov      rcx, qword ptr [win_coordinator]
-    call     coordinator_is_busy
-    mov      ecx, eax
-    call     set_busy
+    ; All inputs now exist. Let discovery run while the UI thread sizes and
+    ; paints the window. Its result is posted back through the message loop.
+    xor      ecx, ecx
+    call     refresh_detected_setup
     cmp      word ptr [rdi + 2048], 0
     je       L_do_MonitorFromWindow
     add      rdi, 2048
@@ -1631,9 +1638,6 @@ L_do_SetTimer:
     mov      r8d, 30000
     xor      r9d, r9d
     call     qword ptr [__imp_SetTimer]
-    call     refresh_schedule_text
-    xor      ecx, ecx
-    call     refresh_detected_setup
     mov      r15b, 1
 L_branch:
     mov      rax, qword ptr [rsp + 312]
@@ -1862,22 +1866,22 @@ L_do_coordinator_schedule_finished:
     cmp      byte ptr [win_exiting], 0
     jne      L_next
     test     rsi, rsi
-    je       L_do_coordinator_is_busy_2
+    je       sync_busy
     mov      rcx, qword ptr [win_coordinator]
     mov      edx, r14d
     call     coordinator_schedule_finished
-L_do_coordinator_is_busy_2:
-    mov      rcx, qword ptr [win_coordinator]
-    call     coordinator_is_busy
-    mov      ecx, eax
-    call     set_busy
     call     refresh_schedule_text
-    jmp      L_next
-L_do_coordinator_is_busy_3:
+    jmp      sync_busy
+busy_notification:
     cmp      byte ptr [win_exiting], 0
     jne      L_next
+sync_busy:
     mov      rcx, qword ptr [win_coordinator]
     call     coordinator_is_busy
+    ; Completion and the coordinator notification can describe the same
+    ; transition. Every row is editable exactly when the UI is idle.
+    cmp      al, byte ptr [win_rows + 8]
+    jne      L_next
     mov      ecx, eax
     call     set_busy
     jmp      L_next
@@ -2036,7 +2040,7 @@ window_proc_dispatch LABEL DWORD
 window_proc_dispatch_1 LABEL DWORD
     dd       L_do_apply_result-window_proc_dispatch_1
     dd       L_do_add_activity-window_proc_dispatch_1
-    dd       L_do_coordinator_is_busy_3-window_proc_dispatch_1
+    dd       busy_notification-window_proc_dispatch_1
     dd       L_do_show_summary-window_proc_dispatch_1
     dd       L_do_coordinator_schedule_finished-window_proc_dispatch_1
     dd       L_do_discovery_finished-window_proc_dispatch_1
@@ -3345,12 +3349,17 @@ on_activity ENDP
 
 ; on_busy(void *context, bool is_busy)
 on_busy PROC PRIVATE
-    movzx    r8d, dl
+    ; start_run applies the busy state synchronously before returning to Windows.
+    test     dl, dl
+    jne      already_handled
+    xor      r8d, r8d
     mov      rcx, qword ptr [win_window]
     mov      edx, WM_APP_BUSY
     xor      r9d, r9d
     db       48h                 ; REX.W marks a tail call for the Windows unwinder.
     jmp      qword ptr [__imp_PostMessageW]
+already_handled:
+    ret
 on_busy ENDP
 
 ; on_summary(void *context, const wchar_t *summary, bool finished)
@@ -3563,14 +3572,14 @@ L_do_enable_control_2:
     call     enable_control
     xor      bl, 1
     lea      rsi, [win_rows]
-    mov      edi, 5
-L_do_refresh_row:
+    mov      edi, APP_COUNT
+next_enabled_row:
     mov      byte ptr [rsi + 8], bl
     mov      rcx, rsi
-    call     refresh_row
+    call     enable_row
     add      rsi, 2536
     dec      rdi
-    jne      L_do_refresh_row
+    jne      next_enabled_row
     call     refresh_schedule_text
     call     refresh_app_update_controls
     mov      rcx, qword ptr [win_panels+10272]
@@ -6468,7 +6477,7 @@ L_do_store_save_reviewed:
     call     store_save_reviewed
     jmp      L_do_set_text
 L_do_store_save:
-    call     store_save
+    call     store_save_if_changed
 L_do_set_text:
     test     al, al
     je       L_do_str_fmt
@@ -6864,14 +6873,16 @@ L_do_coordinator_begin:
     call     coordinator_begin
     test     al, al
     je       L_branch
-    mov      cl, 1
-    call     set_busy
+    ; The job owns a complete snapshot. Start I/O while the UI thread
+    ; disables controls. Results are posted and handled after this command.
     lea      rcx, [run_thread]
     mov      r8d, 31888
     mov      rdx, rsi
     call     start_thread
     test     al, al
     je       L_do_set_busy
+    mov      cl, 1
+    call     set_busy
     add      rsp, 32
     pop      rbx
     pop      rdi
@@ -6973,6 +6984,67 @@ run_thread PROC PRIVATE FRAME
     ret
 run_thread ENDP
 
+; layout_children(Panel *panel, int width, int tab)
+; Move siblings as one operation. Keep the batch local to this layout, including
+; during nested messages. A failed DeferWindowPos discards all previous moves,
+; so on any failure run the same layout once with ordinary SetWindowPos.
+layout_children PROC PRIVATE FRAME
+    push_nv  rbx
+    push_nv  rsi
+    push_nv  rdi
+    push_nv  rbp
+    frame_space 72
+    .endprolog
+    mov      rbx, rcx
+    mov      esi, edx
+    mov      edi, r8d
+    mov      rbp, qword ptr [win_batch]
+    mov      rax, qword ptr [stack_cookie]
+    xor      rax, rsp
+    mov      qword ptr [rsp + 56], rax
+    mov      qword ptr [rsp + 32], rbx     ; owner panel
+    mov      qword ptr [rsp + 40], 0       ; HDWP allocated on first move
+    mov      qword ptr [rsp + 48], 0       ; shared client origin
+    mov      rcx, qword ptr [rbx]
+    lea      rdx, [rsp + 48]
+    call     qword ptr [__imp_ClientToScreen]
+    lea      rax, [rsp + 32]
+    mov      qword ptr [win_batch], rax
+layout_pass:
+    mov      dword ptr [rbx + 10264], 0
+    mov      rcx, rbx
+    mov      edx, esi
+    test     edi, edi
+    je       updates_pass
+    call     layout_settings
+    jmp      finish_pass
+updates_pass:
+    call     layout_updates
+finish_pass:
+    cmp      qword ptr [win_batch], 0
+    je       layout_done
+    mov      qword ptr [win_batch], 0
+    mov      rcx, qword ptr [rsp + 40]
+    test     rcx, rcx
+    je       layout_done
+    cmp      rcx, -1
+    je       layout_pass
+    call     qword ptr [__imp_EndDeferWindowPos]
+    test     eax, eax
+    je       layout_pass
+layout_done:
+    mov      qword ptr [win_batch], rbp
+    mov      rcx, qword ptr [rsp + 56]
+    xor      rcx, rsp
+    call     check_stack_cookie
+    add      rsp, 72
+    pop      rbp
+    pop      rdi
+    pop      rsi
+    pop      rbx
+    ret
+layout_children ENDP
+
 ; layout_panel(int index)
 layout_panel PROC PRIVATE FRAME
     push_nv  r14
@@ -7001,43 +7073,72 @@ layout_panel PROC PRIVATE FRAME
     mov      ebx, dword ptr [rsi + 8]
     mov      r14b, 1
     xor      ebp, ebp
-L_do_layout_settings:
-    mov      dword ptr [rsi + 10264], 0
-    mov      edx, dword ptr [rsp + 48]
+L_place_children:
     mov      rcx, rsi
-    test     edi, edi
-    je       L_do_layout_updates
-    call     layout_settings
-    jmp      L_test_panel_scroll_limit
-L_do_layout_updates:
-    call     layout_updates
-L_test_panel_scroll_limit:
+    mov      edx, dword ptr [rsp + 48]
+    mov      r8d, edi
+    call     layout_children
     mov      eax, dword ptr [rsi + 8]
     mov      ecx, dword ptr [rsi + 12]
     sub      ecx, dword ptr [rsp + 52]
     test     ecx, ecx
     cmovle   ecx, ebp
     cmp      eax, ecx
-    jle      L_do_compare_bytes
+    jle      compare_decor
     mov      dword ptr [rsi + 8], ecx
     mov      eax, ecx
     test     r14b, 1
     mov      r14d, 0
-    jne      L_do_layout_settings
-L_do_compare_bytes:
+    jne      L_place_children
+compare_decor:
     movsxd   rdi, dword ptr [rsi + 10264]
     ; The cards are drawn at their place minus the scroll position, so a changed position moves them too.
     cmp      eax, ebx
     jne      L_do_copy_bytes
     cmp      edi, dword ptr [rsi + 10268]
     jne      L_do_copy_bytes
-    mov      r8, rdi
-    shl      r8, 5
-    lea      rdx, [rsi + 5144]
-    lea      rcx, [rsi + 24]
-    call     compare_bytes
-    test     eax, eax
+    ; A change to one status dot need not repaint every card. Invalidate both
+    ; the previous and current bounds, including one pixel for antialiasing.
+    test     edi, edi
     je       L_do_update_scroll_bar
+    lea      rbp, [rsi + 24]
+    lea      rbx, [rsi + 5144]
+next_decor:
+    movdqu   xmm0, xmmword ptr [rbp]
+    movdqu   xmm1, xmmword ptr [rbp + 16]
+    movdqu   xmm2, xmmword ptr [rbx]
+    movdqu   xmm3, xmmword ptr [rbx + 16]
+    pcmpeqb  xmm2, xmm0
+    pcmpeqb  xmm3, xmm1
+    pand     xmm2, xmm3
+    pmovmskb eax, xmm2
+    cmp      eax, 0ffffh
+    je       unchanged_decor
+    lea      rcx, [rsp + 32]
+    lea      rdx, [rbp + 4]
+    lea      r8, [rbx + 4]
+    call     qword ptr [__imp_UnionRect]
+    mov      eax, dword ptr [rsi + 8]
+    sub      dword ptr [rsp + 36], eax
+    sub      dword ptr [rsp + 44], eax
+    dec      dword ptr [rsp + 32]
+    dec      dword ptr [rsp + 36]
+    inc      dword ptr [rsp + 40]
+    inc      dword ptr [rsp + 44]
+    movdqu   xmm0, xmmword ptr [rbp]
+    movdqu   xmm1, xmmword ptr [rbp + 16]
+    movdqu   xmmword ptr [rbx], xmm0
+    movdqu   xmmword ptr [rbx + 16], xmm1
+    mov      rcx, qword ptr [rsi]
+    lea      rdx, [rsp + 32]
+    mov      r8d, 1
+    call     qword ptr [__imp_InvalidateRect]
+unchanged_decor:
+    add      rbp, 32
+    add      rbx, 32
+    dec      edi
+    jne      next_decor
+    jmp      L_do_update_scroll_bar
 L_do_copy_bytes:
     lea      rcx, [rsi + 5144]
     lea      rdx, [rsi + 24]
@@ -8853,88 +8954,140 @@ L_return:
 layout_info ENDP
 
 ; place(Panel *panel, HWND control, int x, int y, int width, int height)
+; A null panel means a child of the main window. A negative height denotes a
+; combo, where Windows chooses the closed height and we size only its list.
 place PROC PRIVATE FRAME
     push_nv  r15
     push_nv  r14
+    push_nv  r13
+    push_nv  r12
     push_nv  rsi
     push_nv  rdi
     push_nv  rbx
     frame_space 96
     .endprolog
-    mov      esi, r9d
     mov      edi, r8d
+    mov      esi, r9d
     mov      rbx, rdx
-    mov      r14, rcx
+    mov      r12d, dword ptr [rsp + 192]
+    mov      r13d, dword ptr [rsp + 200]
     mov      rax, qword ptr [stack_cookie]
     xor      rax, rsp
     mov      qword ptr [rsp + 88], rax
+    xor      r14d, r14d
+    test     rcx, rcx
+    je       main_child
+    sub      esi, dword ptr [rcx + 8]
+    mov      rax, qword ptr [win_batch]
+    test     rax, rax
+    je       single_child
+    cmp      qword ptr [rax], rcx
+    jne      single_child
+    mov      r14, rax
+    lea      r15, [rax + 16]
+    jmp      check_rect
+single_child:
+    mov      rcx, qword ptr [rcx]
+    jmp      get_origin
+main_child:
+    mov      rcx, qword ptr [win_window]
+get_origin:
     lea      r15, [rsp + 64]
     mov      qword ptr [r15], 0
-    lea      rdx, [rsp + 72]
-    mov      rcx, rbx
-    call     qword ptr [__imp_GetWindowRect]
-    mov      rcx, rbx
-    call     qword ptr [__imp_GetParent]
-    mov      rcx, rax
     mov      rdx, r15
     call     qword ptr [__imp_ClientToScreen]
+check_rect:
+    mov      rcx, rbx
+    lea      rdx, [rsp + 72]
+    call     qword ptr [__imp_GetWindowRect]
+    mov      eax, dword ptr [rsp + 84]
+    sub      eax, dword ptr [rsp + 76]
+    test     r13d, r13d
+    js       center_combo
+    cmp      eax, r13d
+    jne      changed
+    jmp      check_origin
+center_combo:
+    mov      ecx, 32
+    call     ui_px
+    sub      eax, dword ptr [rsp + 84]
+    add      eax, dword ptr [rsp + 76]
+    mov      edx, eax
+    shr      edx, 31
+    add      eax, edx
+    sar      eax, 1
+    add      esi, eax
+check_origin:
+    mov      eax, dword ptr [rsp + 72]
+    sub      eax, dword ptr [r15]
+    cmp      eax, edi
+    jne      changed
+    mov      eax, dword ptr [rsp + 76]
+    sub      eax, dword ptr [r15 + 4]
+    cmp      eax, esi
+    jne      changed
+    mov      eax, dword ptr [rsp + 80]
+    sub      eax, dword ptr [rsp + 72]
+    cmp      eax, r12d
+    je       placed
+changed:
+    test     r13d, r13d
+    jns      sized
+    mov      ecx, 400
+    call     ui_px
+    mov      r13d, eax
+sized:
     test     r14, r14
-    je       L_test_current_left_origin_x_x
-    mov      edx, dword ptr [r14 + 8]
-    jmp      L_test_current_left_origin_x_x_2
-L_test_current_left_origin_x_x:
-    xor      edx, edx
-L_test_current_left_origin_x_x_2:
-    mov      ecx, dword ptr [rsp + 184]
-    mov      eax, dword ptr [rsp + 176]
-    sub      esi, edx
-    mov      edx, dword ptr [rsp + 72]
-    mov      r8d, edx
-    sub      r8d, dword ptr [rsp + 64]
-    cmp      r8d, edi
-    jne      L_do_SetWindowPos
-    mov      r8d, dword ptr [rsp + 76]
-    mov      r9d, r8d
-    sub      r9d, dword ptr [rsp + 68]
-    cmp      r9d, esi
-    jne      L_do_SetWindowPos
-    mov      r9d, dword ptr [rsp + 80]
-    sub      r9d, edx
-    cmp      r9d, eax
-    jne      L_do_SetWindowPos
-    mov      edx, dword ptr [rsp + 84]
-    sub      edx, r8d
-    cmp      edx, ecx
-    je       L_branch
-L_do_SetWindowPos:
-    ; Windows would otherwise move the control's picture along with it. Several controls move in one pass, so a
-    ; picture can already have another control's drawn over it; each one is redrawn instead.
-    mov      dword ptr [rsp + 40], ecx
-    mov      dword ptr [rsp + 32], eax
+    je       move_now
+    mov      rcx, qword ptr [r14 + 8]
+    cmp      rcx, -1
+    je       placed
+    test     rcx, rcx
+    jne      defer_move
+    mov      ecx, 160                     ; room for a full panel including history
+    call     qword ptr [__imp_BeginDeferWindowPos]
+    test     rax, rax
+    je       batch_failed
+    mov      rcx, rax
+defer_move:
+    ; Repaint at the new location instead of copying pixels from an overlapping sibling.
+    mov      dword ptr [rsp + 56], 276     ; NOZORDER | NOACTIVATE | NOCOPYBITS
+    mov      dword ptr [rsp + 48], r13d
+    mov      dword ptr [rsp + 40], r12d
+    mov      dword ptr [rsp + 32], esi
+    mov      r9d, edi
+    xor      r8d, r8d
+    mov      rdx, rbx
+    call     qword ptr [__imp_DeferWindowPos]
+    test     rax, rax
+    jne      save_batch
+batch_failed:
+    mov      rax, -1
+save_batch:
+    mov      qword ptr [r14 + 8], rax
+    jmp      placed
+move_now:
     mov      dword ptr [rsp + 48], 276
+    mov      dword ptr [rsp + 40], r13d
+    mov      dword ptr [rsp + 32], r12d
     mov      rcx, rbx
     xor      edx, edx
     mov      r8d, edi
     mov      r9d, esi
     call     qword ptr [__imp_SetWindowPos]
-L_branch:
-    mov      rax, qword ptr [rsp + 88]
-    xor      rax, rsp
-    mov      rcx, qword ptr [stack_cookie]
-    cmp      rcx, rax
-    jne      L_cookie_error
+placed:
+    mov      rcx, qword ptr [rsp + 88]
+    xor      rcx, rsp
+    call     check_stack_cookie
     add      rsp, 96
     pop      rbx
     pop      rdi
     pop      rsi
+    pop      r12
+    pop      r13
     pop      r14
     pop      r15
     ret
-L_cookie_error:
-    mov      rcx, qword ptr [rsp + 88]
-    xor      rcx, rsp
-    call     check_stack_cookie
-    int      3
 place ENDP
 
 ; layout_program(Panel *panel, ProgramRow *row, int x, int y, int width) -> int
@@ -9378,6 +9531,119 @@ L_return:
     ret
 state_color ENDP
 
+; fill_time_choices(HWND combo, int count, int saved)
+fill_time_choices PROC PRIVATE FRAME
+    push_nv  rbx
+    push_nv  rsi
+    push_nv  rdi
+    push_nv  rbp
+    frame_space 120
+    .endprolog
+    mov      rbx, rcx
+    mov      esi, edx
+    mov      edi, r8d
+    mov      rax, qword ptr [stack_cookie]
+    xor      rax, rsp
+    mov      qword ptr [rsp + 112], rax
+    mov      edx, 326                    ; CB_GETCOUNT
+    xor      r8d, r8d
+    xor      r9d, r9d
+    call     qword ptr [__imp_SendMessageW]
+    test     eax, eax
+    jne      choices_done
+    ; The drop-down has its own scroll bar. Avoid recalculating and painting its
+    ; theme on each insert. The list is still closed and the combo stays enabled.
+    mov      qword ptr [rsp + 40], 0
+    mov      dword ptr [rsp + 48], 64      ; COMBOBOXINFO shares the label buffer
+    lea      rdx, [rsp + 48]
+    mov      rcx, rbx
+    call     qword ptr [__imp_GetComboBoxInfo]
+    test     eax, eax
+    je       reserve_choices
+    mov      rcx, qword ptr [rsp + 104]    ; hwndList
+    test     rcx, rcx
+    je       reserve_choices
+    mov      qword ptr [rsp + 40], rcx
+    lea      rdx, [s_empty]
+    mov      r8, rdx
+    call     qword ptr [__imp_SetWindowTheme]
+    mov      rcx, qword ptr [rsp + 40]
+    mov      edx, 11                      ; WM_SETREDRAW
+    xor      r8d, r8d
+    xor      r9d, r9d
+    call     qword ptr [__imp_SendMessageW]
+reserve_choices:
+    mov      rcx, rbx
+    mov      edx, 353                    ; CB_INITSTORAGE
+    mov      r8d, esi
+    mov      r9d, 384
+    call     qword ptr [__imp_SendMessageW]
+    xor      ebp, ebp
+next_choice:
+    lea      r8, [s_02d]
+    mov      r9d, ebp
+    cmp      esi, 24
+    jne      format_choice
+    lea      r8, [s_d_s]
+    lea      rax, [s_am]
+    cmp      ebp, 12
+    jb       hour_am
+    lea      rax, [s_pm]
+    sub      r9d, 12
+hour_am:
+    mov      qword ptr [rsp + 32], rax
+    test     r9d, r9d
+    jne      format_choice
+    mov      r9d, 12
+format_choice:
+    lea      rcx, [rsp + 48]
+    mov      edx, 32
+    call     str_fmt
+    mov      rcx, rbx
+    mov      edx, 323                    ; CB_ADDSTRING
+    xor      r8d, r8d
+    lea      r9, [rsp + 48]
+    call     qword ptr [__imp_SendMessageW]
+    cmp      eax, ebp
+    jne      reset_choices
+    inc      ebp
+    cmp      ebp, esi
+    jb       next_choice
+    mov      rcx, rbx
+    mov      edx, 334                    ; CB_SETCURSEL
+    mov      r8d, edi
+    xor      r9d, r9d
+    call     qword ptr [__imp_SendMessageW]
+    jmp      restore_list
+reset_choices:
+    ; Discard an incomplete list so the next settings refresh can retry.
+    mov      rcx, rbx
+    mov      edx, 331                    ; CB_RESETCONTENT
+    xor      r8d, r8d
+    xor      r9d, r9d
+    call     qword ptr [__imp_SendMessageW]
+restore_list:
+    mov      rcx, qword ptr [rsp + 40]
+    test     rcx, rcx
+    je       choices_done
+    mov      edx, 11
+    mov      r8d, 1
+    xor      r9d, r9d
+    call     qword ptr [__imp_SendMessageW]
+    mov      rcx, qword ptr [rsp + 40]
+    call     ui_theme_scrollbars
+choices_done:
+    mov      rcx, qword ptr [rsp + 112]
+    xor      rcx, rsp
+    call     check_stack_cookie
+    add      rsp, 120
+    pop      rbp
+    pop      rdi
+    pop      rsi
+    pop      rbx
+    ret
+fill_time_choices ENDP
+
 ; layout_timing(Panel *panel, const TimingControls *controls, int cx, int y, int cw) -> int
 layout_timing PROC PRIVATE FRAME
     ; Places a set of timing controls. Returns the y below them.
@@ -9722,93 +9988,14 @@ place_field ENDP
 
 ; place_combo(Panel *panel, HWND combo, int x, int y, int width)
 place_combo PROC PRIVATE FRAME
-    ; A drop-down list decides its own height; the height passed here only bounds its list.
-    push_nv  r15
-    push_nv  r14
-    push_nv  r13
-    push_nv  r12
-    push_nv  rsi
-    push_nv  rdi
-    push_nv  rbp
-    push_nv  rbx
-    frame_space 88
+    frame_space 56
     .endprolog
-    mov      r14d, r9d
-    mov      esi, r8d
-    mov      rdi, rdx
-    mov      rbx, rcx
-    mov      r13d, dword ptr [rsp + 192]
-    mov      rax, qword ptr [stack_cookie]
-    xor      rax, rsp
-    mov      qword ptr [rsp + 80], rax
-    lea      r15, [rsp + 56]
-    mov      qword ptr [r15], 0
-    lea      r12, [rsp + 64]
-    mov      rcx, rdx
-    mov      rdx, r12
-    call     qword ptr [__imp_GetWindowRect]
-    mov      rcx, rdi
-    call     qword ptr [__imp_GetParent]
-    mov      rcx, rax
-    mov      rdx, r15
-    call     qword ptr [__imp_ClientToScreen]
-    mov      ecx, 32
-    call     ui_px
-    mov      ecx, dword ptr [r12]
-    mov      edx, dword ptr [r12 + 4]
-    sub      eax, dword ptr [r12 + 12]
-    add      eax, edx
-    mov      ebp, eax
-    shr      ebp, 31
-    add      ebp, eax
-    sar      ebp, 1
-    add      ebp, r14d
-    mov      eax, ecx
-    sub      eax, dword ptr [r15]
-    cmp      eax, esi
-    jne      L_do_ui_px
-    sub      edx, dword ptr [rsp + 60]
-    mov      eax, ebp
-    sub      eax, dword ptr [rbx + 8]
-    cmp      edx, eax
-    jne      L_do_ui_px
-    mov      eax, dword ptr [rsp + 72]
-    sub      eax, ecx
-    cmp      eax, r13d
-    je       L_branch
-L_do_ui_px:
-    mov      ecx, 400
-    call     ui_px
-    sub      ebp, dword ptr [rbx + 8]
-    mov      dword ptr [rsp + 40], eax
-    mov      dword ptr [rsp + 32], r13d
-    mov      dword ptr [rsp + 48], 276
-    mov      rcx, rdi
-    xor      edx, edx
-    mov      r8d, esi
-    mov      r9d, ebp
-    call     qword ptr [__imp_SetWindowPos]
-L_branch:
-    mov      rax, qword ptr [rsp + 80]
-    xor      rax, rsp
-    mov      rcx, qword ptr [stack_cookie]
-    cmp      rcx, rax
-    jne      L_cookie_error
-    add      rsp, 88
-    pop      rbx
-    pop      rbp
-    pop      rdi
-    pop      rsi
-    pop      r12
-    pop      r13
-    pop      r14
-    pop      r15
+    mov      eax, dword ptr [rsp + 96]
+    mov      dword ptr [rsp + 32], eax
+    mov      dword ptr [rsp + 40], -1
+    call     place
+    add      rsp, 56
     ret
-L_cookie_error:
-    mov      rcx, qword ptr [rsp + 80]
-    xor      rcx, rsp
-    call     check_stack_cookie
-    int      3
 place_combo ENDP
 
 ; request_layout(void)
@@ -10417,6 +10604,22 @@ refresh_row PROC PRIVATE FRAME
     lea      rdx, [rsi + 400]
     mov      rcx, qword ptr [rsi + 2480]
     call     set_text
+    mov      rcx, qword ptr [rsp + 528]
+    xor      rcx, rsp
+    call     check_stack_cookie
+    mov      rcx, rsi
+    add      rsp, 536
+    pop      rdi
+    pop      rsi
+    jmp      enable_row
+refresh_row ENDP
+
+; Enabling controls does not change the version, status or message labels.
+enable_row PROC PRIVATE FRAME
+    push_nv  rsi
+    frame_space 32
+    .endprolog
+    mov      rsi, rcx
     mov      dl, byte ptr [rsi + 8]
     mov      rcx, qword ptr [rsi + 2496]
     call     enable_control
@@ -10435,22 +10638,10 @@ L_do_enable_control:
     call     enable_control
     mov      dl, byte ptr [rsi + 8]
     mov      rcx, qword ptr [rsi + 2520]
-    call     enable_control
-    mov      rax, qword ptr [rsp + 528]
-    xor      rax, rsp
-    mov      rcx, qword ptr [stack_cookie]
-    cmp      rcx, rax
-    jne      L_cookie_error
-    add      rsp, 536
-    pop      rdi
+    add      rsp, 32
     pop      rsi
-    ret
-L_cookie_error:
-    mov      rcx, qword ptr [rsp + 528]
-    xor      rcx, rsp
-    call     check_stack_cookie
-    int      3
-refresh_row ENDP
+    jmp      enable_control
+enable_row ENDP
 
 ; state_label(const ProgramRow *row) -> const wchar_t *
 state_label PROC PRIVATE
@@ -11310,50 +11501,6 @@ L_loop_int_i_0_i_count_i_2:
     mov      rcx, rsi
     call     ui_combo
     mov      qword ptr [rbx + 80], rax
-    lea      rsi, [s_pm]
-    mov      edi, 12
-    lea      r15, [s_d_s]
-    lea      r12, [rsp + 64]
-L_next:
-    mov      ebp, r14d
-    sub      ebp, 12
-    mov      rax, rsi
-    lea      rcx, [s_am]
-    cmovb    rax, rcx
-    cmovae   r14d, ebp
-    test     r14d, r14d
-    cmove    r14d, edi
-    mov      qword ptr [rsp + 32], rax
-    mov      edx, 32
-    mov      rcx, r12
-    mov      r8, r15
-    mov      r9d, r14d
-    call     str_fmt
-    mov      rcx, qword ptr [rbx + 72]
-    mov      edx, 323
-    xor      r8d, r8d
-    mov      r9, r12
-    call     r13
-    lea      r14d, [rbp + 13]
-    cmp      r14d, 24
-    jne      L_next
-    xor      r14d, r14d
-    lea      r15, [s_02d]
-    lea      r12, [rsp + 64]
-L_do_str_fmt:
-    mov      edx, 32
-    mov      rcx, r12
-    mov      r8, r15
-    mov      r9d, r14d
-    call     str_fmt
-    mov      rcx, qword ptr [rbx + 80]
-    mov      edx, 323
-    xor      r8d, r8d
-    mov      r9, r12
-    call     r13
-    inc      r14d
-    cmp      r14d, 60
-    jne      L_do_str_fmt
     mov      dword ptr [rsp + 32], 1
     lea      rdx, [s_on_these_days]
     xor      r12d, r12d
@@ -11461,16 +11608,6 @@ load_timing PROC PRIVATE FRAME
     call     rbx
     mov      rcx, rsi
     call     show_interval
-    movsxd   r8, dword ptr [rdi + 12]
-    mov      rcx, qword ptr [rsi + 72]
-    mov      edx, 334
-    xor      r9d, r9d
-    call     rbx
-    movsxd   r8, dword ptr [rdi + 16]
-    mov      rcx, qword ptr [rsi + 80]
-    mov      edx, 334
-    xor      r9d, r9d
-    call     rbx
 L_loop_int_i_0_i_7_i:
     mov      eax, dword ptr [rdi + 20]
     mov      rcx, qword ptr [rsi + 8*r14 + 96]
@@ -11584,6 +11721,20 @@ show_timing_mode PROC PRIVATE FRAME
     cmp      rax, 1
     sete     bl
     setne    bpl
+    jne      show_mode
+    ; Only a daily schedule needs the 24 hour and 60 minute choices.
+    ; Until then CB_GETCURSEL returns CB_ERR and read_timing keeps the saved time.
+    mov      rax, qword ptr [rsi]
+    mov      rcx, qword ptr [rsi + 72]
+    mov      edx, 24
+    mov      r8d, dword ptr [rax + TIMING_HOUR]
+    call     fill_time_choices
+    mov      rax, qword ptr [rsi]
+    mov      rcx, qword ptr [rsi + 80]
+    mov      edx, 60
+    mov      r8d, dword ptr [rax + TIMING_MINUTE]
+    call     fill_time_choices
+show_mode:
     mov      rcx, qword ptr [rsi + 24]
     mov      edx, ebp
     call     show_control

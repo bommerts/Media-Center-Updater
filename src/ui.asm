@@ -391,6 +391,10 @@ field_brush db 8 dup(?)
 align 8
 tooltips db 8 dup(?)
 
+; Four normal card switches (off/on, enabled/disabled). Each slot holds the
+; drawing DC, selected bitmap, previous bitmap and width/height in pixels.
+switch_images db 4 * 32 dup(?)
+
 .code
 
 ; ui_px(int value) -> int
@@ -864,6 +868,34 @@ L_return:
     ret
 ui_set_theme ENDP
 
+clear_switch_images PROC PRIVATE FRAME
+    push_nv  rsi
+    push_nv  rdi
+    frame_space 40
+    .endprolog
+    lea      rsi, [switch_images]
+    mov      edi, 4
+next_image:
+    mov      rcx, qword ptr [rsi]
+    test     rcx, rcx
+    je       skip_image
+    mov      rdx, qword ptr [rsi + 16]
+    call     qword ptr [__imp_SelectObject]
+    mov      rcx, qword ptr [rsi + 8]
+    call     qword ptr [__imp_DeleteObject]
+    mov      rcx, qword ptr [rsi]
+    call     qword ptr [__imp_DeleteDC]
+    mov      qword ptr [rsi], 0
+skip_image:
+    add      rsi, 32
+    dec      edi
+    jne      next_image
+    add      rsp, 40
+    pop      rdi
+    pop      rsi
+    ret
+clear_switch_images ENDP
+
 ; ui_shutdown(void)
 ui_shutdown PROC FRAME
     push_nv  rsi
@@ -871,6 +903,7 @@ ui_shutdown PROC FRAME
     push_nv  rbx
     frame_space 32
     .endprolog
+    call     clear_switch_images
     xor      edi, edi
     lea      rbx, [fonts]
     mov      rsi, qword ptr [__imp_DeleteObject]
@@ -1700,6 +1733,9 @@ ui_refresh_controls PROC FRAME
     frame_space 32
     .endprolog
     mov      rsi, rcx
+    ; Both font scaling and theme changes refresh all controls here.
+    call     clear_switch_images
+    mov      rcx, rsi
     lea      rdx, [refresh_control]
     xor      r8d, r8d
     call     qword ptr [__imp_EnumChildWindows]
@@ -3297,29 +3333,8 @@ draw_button PROC PRIVATE FRAME
     setle    cl
     or       cl, al
     jne      L_branch_6
-    mov      rcx, rbx
-    call     qword ptr [__imp_CreateCompatibleDC]
-    mov      rdi, rax
     mov      r14, rbx
-    mov      rcx, rbx
     mov      dword ptr [rsp + 84], r12d
-    mov      edx, r12d
-    mov      r8d, esi
-    call     qword ptr [__imp_CreateCompatibleBitmap]
-    mov      r12, qword ptr [__imp_SelectObject]
-    mov      rcx, rdi
-    mov      qword ptr [rsp + 160], rax
-    mov      rdx, rax
-    call     r12
-    mov      qword ptr [rsp + 152], rax
-    mov      eax, ebp
-    shr      eax, 13
-    and      eax, 2040
-    lea      rcx, [fonts]
-    mov      rdx, qword ptr [rax + rcx]
-    mov      rcx, rdi
-    call     r12
-    mov      qword ptr [rsp + 144], rax
     mov      al, 1
     test     r13b, 4
     jne      L_do_SendMessageW
@@ -3347,6 +3362,71 @@ L_do_SendMessageW:
     test     al, 1
     sete     bl
 L_do_GetWindowTextW:
+    ; Only the common, unfocused card switches have interchangeable pixels.
+    ; Keep the normal drawing path for hover, press, focus and other surfaces.
+    mov      qword ptr [rsp + 752], 0
+    mov      eax, ebp
+    and      eax, 0ffffffh
+    cmp      eax, 0201h                    ; BUTTON_SWITCH, SURFACE_CARD, FONT_BODY
+    jne      render_button
+    test     r13b, 51h                     ; CDIS_HOT | CDIS_FOCUS | CDIS_SELECTED
+    jne      render_button
+    cmp      r12d, 512
+    ja       render_button
+    cmp      esi, 128
+    ja       render_button
+    movzx    eax, byte ptr [rsp + 83]
+    xor      edx, edx
+    cmp      qword ptr [rsp + 136], 1
+    sete     dl
+    lea      eax, [rdx + 2*rax]
+    shl      eax, 5
+    lea      rdi, [switch_images]
+    add      rdi, rax
+    mov      rax, qword ptr [rdi]
+    test     rax, rax
+    jne      try_switch_image
+    mov      qword ptr [rsp + 752], rdi
+    jmp      render_button
+try_switch_image:
+    cmp      r12d, dword ptr [rdi + 24]
+    jne      render_button
+    cmp      esi, dword ptr [rdi + 28]
+    jne      render_button
+    mov      dword ptr [rsp + 64], 00cc0020h
+    mov      dword ptr [rsp + 56], 0
+    mov      dword ptr [rsp + 48], 0
+    mov      qword ptr [rsp + 40], rax
+    mov      dword ptr [rsp + 32], esi
+    mov      r9d, r12d
+    xor      r8d, r8d
+    xor      edx, edx
+    mov      rcx, r14
+    call     qword ptr [__imp_BitBlt]
+    test     eax, eax
+    jne      L_branch_6
+render_button:
+    mov      rcx, r14
+    call     qword ptr [__imp_CreateCompatibleDC]
+    mov      rdi, rax
+    mov      rcx, r14
+    mov      edx, r12d
+    mov      r8d, esi
+    call     qword ptr [__imp_CreateCompatibleBitmap]
+    mov      r12, qword ptr [__imp_SelectObject]
+    mov      rcx, rdi
+    mov      qword ptr [rsp + 160], rax
+    mov      rdx, rax
+    call     r12
+    mov      qword ptr [rsp + 152], rax
+    mov      eax, ebp
+    shr      eax, 13
+    and      eax, 2040
+    lea      rcx, [fonts]
+    mov      rdx, qword ptr [rax + rcx]
+    mov      rcx, rdi
+    call     r12
+    mov      qword ptr [rsp + 144], rax
     lea      rcx, [theme]
     mov      r12b, byte ptr [rsp + 83]
     movzx    eax, r12b
@@ -3982,10 +4062,31 @@ L_do_BitBlt:
     xor      r8d, r8d
     mov      r9d, dword ptr [rsp + 84]
     call     qword ptr [__imp_BitBlt]
+    mov      ebx, eax
     mov      rcx, rdi
     mov      rdx, qword ptr [rsp + 144]
     mov      rsi, qword ptr [__imp_SelectObject]
     call     rsi
+    test     ebx, ebx
+    je       free_button
+    mov      rdx, qword ptr [rsp + 752]
+    test     rdx, rdx
+    je       free_button
+    cmp      qword ptr [rdx], 0
+    jne      free_button
+    mov      rcx, qword ptr [rsp + 152]
+    test     rcx, rcx
+    je       free_button
+    mov      qword ptr [rdx + 16], rcx
+    mov      rax, qword ptr [rsp + 160]
+    mov      qword ptr [rdx + 8], rax
+    mov      eax, dword ptr [rsp + 84]
+    mov      dword ptr [rdx + 24], eax
+    mov      eax, dword ptr [rsp + 120]
+    mov      dword ptr [rdx + 28], eax
+    mov      qword ptr [rdx], rdi
+    jmp      L_branch_6
+free_button:
     mov      rcx, rdi
     mov      rdx, qword ptr [rsp + 152]
     call     rsi

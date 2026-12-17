@@ -59,6 +59,94 @@ static void provider_check(void)
         result.state == STATE_UPDATE_AVAILABLE && !wcscmp(result.available_version, L"5.19.0.9700"));
 }
 
+/* Each app has its own timer and request counter. Only the run thread
+   records results, including when the two providers finish out of order. */
+typedef struct CheckPair
+{
+    HANDLE timer[2];
+    int requests[2], available;
+} CheckPair;
+
+static HttpStatus delayed_response(void *context, const HttpRequest *request, HttpResponse *response)
+{
+    static const wchar_t *const urls[2][2] = {
+        { L"http://localhost:7878/radarr/api/v3/system/status", L"http://localhost:7878/radarr/api/v3/update" },
+        { L"http://localhost:8989/sonarr/api/v3/system/status", L"http://localhost:8989/sonarr/api/v3/update" }
+    };
+    CheckPair *pair = context;
+    int app = wcsstr(request->url, L"/sonarr/") != NULL;
+    int step = pair->requests[app]++;
+    if (request->method || step >= 2 || wcscmp(request->url, urls[app][step])) return HTTP_E_NETWORK;
+    LARGE_INTEGER due;
+    due.QuadPart = -50 * 10000;  /* 50 ms per simulated response */
+    if (!SetWaitableTimer(pair->timer[app], &due, 0, NULL, NULL, FALSE) ||
+        WaitForSingleObject(pair->timer[app], 5000) != WAIT_OBJECT_0) return HTTP_E_TIMEOUT;
+    const char *body = step == 0 ? "{\"version\":\"5.18.4.9674\",\"packageUpdateMechanism\":\"builtIn\"}" :
+        "[{\"version\":\"5.19.0.9700\",\"latest\":true,\"installable\":true}]";
+    memset(response, 0, sizeof(*response));
+    response->status = 200;
+    response->body_length = strlen(body);
+    response->body = xmalloc(response->body_length + 1);
+    memcpy(response->body, body, response->body_length + 1);
+    return HTTP_OK;
+}
+
+static void record_check(void *context, const UpdateResult *result)
+{
+    CheckPair *pair = context;
+    if (result->state == STATE_CHECKING) return;
+    require(result->state == STATE_UPDATE_AVAILABLE && !wcscmp(result->available_version, L"5.19.0.9700") &&
+        result->id == (pair->available ? APP_SONARR : APP_RADARR));
+    pair->available++;
+}
+
+static void benchmark_checks(LONGLONG frequency)
+{
+    enum { rounds = 8 };
+    CheckPair pair = { 0 };
+    AppSettings settings;
+    Coordinator coordinator;
+    LONGLONG elapsed[2] = { 0 };
+    settings_defaults(&settings);
+    settings.programs[APP_RADARR] = radarr;
+    for (int i = 0; i < APP_COUNT; i++)
+    {
+        settings.programs[i].enabled = i == APP_RADARR || i == APP_SONARR;
+        settings.programs[i].auto_install = false;
+    }
+    wcscpy_s(settings.programs[APP_SONARR].server_url, URLN, L"http://localhost:8989/sonarr");
+    wcscpy_s(settings.programs[APP_SONARR].api_key, KEYN, L"test-only");
+    providers_init(&providers, delayed_response, &pair);
+    coordinator_init(&coordinator, &settings, &store, providers_interface(&providers));
+    coordinator.events.context = &pair;
+    coordinator.events.result_changed = record_check;
+    for (int i = 0; i < 2; i++)
+    {
+        pair.timer[i] = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_MODIFY_STATE | SYNCHRONIZE);
+        require(pair.timer[i] != NULL);
+    }
+    /* Warm up both paths once, then alternate which one goes first. */
+    for (int round = 0; round <= rounds; round++)
+        for (int turn = 0; turn < 2; turn++)
+        {
+            int concurrent = (round + turn) & 1;
+            coordinator.parallel_checks = concurrent != 0;
+            pair.requests[0] = pair.requests[1] = pair.available = 0;
+            LARGE_INTEGER start, end;
+            QueryPerformanceCounter(&start);
+            coordinator_run(&coordinator, false);
+            QueryPerformanceCounter(&end);
+            require(pair.available == 2 && pair.requests[0] == 2 && pair.requests[1] == 2);
+            if (round) elapsed[concurrent] += end.QuadPart - start.QuadPart;
+        }
+    for (int i = 0; i < 2; i++)
+    {
+        CloseHandle(pair.timer[i]);
+        printf("two_apps_%s_50ms,%d,%.2f\n", i ? "parallel" : "serial", rounds, elapsed[i] * 1e9 / frequency / rounds);
+    }
+}
+
 static void release_check(void)
 {
     static const char release[] =
@@ -160,8 +248,13 @@ static void prepare(void)
     wcscpy_s(radarr.api_key, KEYN, L"test-only");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--checks")))
+    {
+        fputs("Usage: benchmark.exe [--checks]\n", stderr);
+        return 1;
+    }
     static const struct { const char *name; void (*run)(void); int repetitions; } cases[] = {
         { "radarr_check", provider_check, 36000 },
         { "release_check", release_check, 60000 },
@@ -180,6 +273,11 @@ int main(void)
     require(atexit(cleanup) == 0);
     prepare();
     puts("case,iterations,ns_per_operation");
+    if (argc == 2)
+    {
+        benchmark_checks(frequency.QuadPart);
+        return 0;
+    }
     for (size_t i = 0; i < COUNTOF(cases); i++)
     {
         for (int j = 0; j < 20; j++) cases[i].run();
