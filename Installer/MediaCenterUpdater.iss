@@ -1,5 +1,5 @@
 ; Inno Setup script for Media Center Updater.
-; Build it with: .\Publish.ps1 -Installer   (passes MyAppVersion from src\version.h)
+; Build it with: .\Publish.ps1 -Installer   (passes MyAppVersion from the compiled application)
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.0.0"

@@ -1,10 +1,6 @@
 /* Offline workloads for the real updater core. Link this same harness with either revision.
    Each run writes one CSV row per case. Fixture creation, warm-up and cleanup are untimed. */
-#include "../src/coordinator.h"
-#include "../src/providers.h"
-#include "../src/selfupdate.h"
-#include "../src/system.h"
-#include "../src/xml.h"
+#include "updater.h"
 #include <stdio.h>
 
 static SettingsStore store;
@@ -252,11 +248,39 @@ static void prepare(void)
     wcscpy_s(radarr.api_key, KEYN, L"test-only");
 }
 
+/* Time first use of each Windows service. Look up a deliberately missing
+   task and read only this process's command line. No task is modified. */
+static void benchmark_windows(void)
+{
+    LARGE_INTEGER frequency, start, end;
+    wchar_t task[96], *line = NULL;
+    DWORD pid = GetCurrentProcessId();
+    require(QueryPerformanceFrequency(&frequency) != 0);
+    require(swprintf_s(task, COUNTOF(task), L"MediaCenterUpdater.Benchmark.Missing.%lu", pid) > 0);
+    puts("case,iterations,ns_per_operation");
+    QueryPerformanceCounter(&start);
+    int state = task_enabled(task);
+    QueryPerformanceCounter(&end);
+    require(state == 0);
+    printf("startup_setting,1,%.2f\n", (end.QuadPart - start.QuadPart) * 1e9 / frequency.QuadPart);
+    QueryPerformanceCounter(&start);
+    bool found = proc_wmi_command_line(pid, &line);
+    QueryPerformanceCounter(&end);
+    require(found && line && wcscmp(line, GetCommandLineW()) == 0);
+    xfree(line);
+    printf("launch_options,1,%.2f\n", (end.QuadPart - start.QuadPart) * 1e9 / frequency.QuadPart);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--windows"))
+    {
+        benchmark_windows();
+        return 0;
+    }
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--checks")))
     {
-        fputs("Usage: benchmark.exe [--checks]\n", stderr);
+        fputs("Usage: benchmark.exe [--checks | --windows]\n", stderr);
         return 1;
     }
     static const struct { const char *name; void (*run)(void); int repetitions; } cases[] = {

@@ -1,12 +1,7 @@
 /* Verification for the update logic. Uses simulated providers and HTTP responses and never installs real updates.
    Run without arguments for the test suite, or with one of the --inspect options to look at this PC (read-only). */
 #include <winsock2.h>
-#include "../src/coordinator.h"
-#include "../src/discovery.h"
-#include "../src/providers.h"
-#include "../src/selfupdate.h"
-#include "../src/system.h"
-#include "../src/xml.h"
+#include "updater.h"
 #include <stdio.h>
 
 static int passed;
@@ -17,13 +12,13 @@ static void print(const wchar_t *format, ...)
     wchar_t text[4096];
     va_list args;
     va_start(args, format);
-    str_vfmt(text, COUNTOF(text), format, args);
+    _vsnwprintf_s(text, COUNTOF(text), _TRUNCATE, format, args);
     va_end(args);
     char *utf8 = wide_to_utf8(text, NULL);
     fputs(utf8, stdout);
     fputc('\n', stdout);
     fflush(stdout);
-    free(utf8);
+    xfree(utf8);
 }
 
 static void check(bool value, const wchar_t *message)
@@ -212,7 +207,7 @@ static HttpStatus fake_send(void *context, const HttpRequest *request, HttpRespo
     if (request->headers && wcsstr(request->headers, L"X-Api-Key: test-token\r\n")) http->authenticated++;
     bool status_path = str_iends(url->path, L"/status");
     bool commands = str_iends(url->path, L"/command");
-    free(url);
+    xfree(url);
     if (http->refuse) return HTTP_E_CONNECT;
     if (http->feed)
     {
@@ -263,7 +258,7 @@ static void sqlite_execute(const wchar_t *path, const char *sql)
     char *utf8 = wide_to_utf8(path, NULL);
     bool ok = open(utf8, &database) == 0 && exec(database, sql, NULL, NULL, NULL) == 0;
     if (database) close(database);
-    free(utf8);
+    xfree(utf8);
     if (!ok)
     {
         print(L"FAIL test SQL failed");
@@ -286,7 +281,7 @@ static int sqlite_count(const wchar_t *path, const char *sql)
         result = column_int(statement, 0);
     if (statement) finalize(statement);
     if (database) close(database);
-    free(utf8);
+    xfree(utf8);
     return result;
 }
 
@@ -390,7 +385,7 @@ static bool verify_restart_for_pid(DWORD pid, const wchar_t *label, const wchar_
         print(L"FAIL %s: proc_restart_token(%lu) failed (error %lu)", label, pid, GetLastError());
         return false;
     }
-    str_fmt(marker, COUNTOF(marker), L"%s\\%s.txt", folder, label);
+    swprintf_s(marker, COUNTOF(marker), L"%s\\%s.txt", folder, label);
     const wchar_t *args[] = { L"--check-restart", marker, L"-b0 & test" };
     bool launched = proc_restart(token, exe, args, COUNTOF(args), exe_dir, detail, COUNTOF(detail));
     CloseHandle(token);
@@ -404,16 +399,16 @@ static bool verify_restart_for_pid(DWORD pid, const wchar_t *label, const wchar_
     for (int i = 0; i < 200; i++)
     {
         if (file_read_all(marker, 4096, &data, &len) == FR_OK && len > 0) break;
-        free(data);
+        xfree(data);
         data = NULL;
         Sleep(50);
     }
     wchar_t *text = data ? utf8_to_wide(data, (int)len) : NULL;
-    str_fmt(expected, COUNTOF(expected), L"elevated=0 session=%lu arg=-b0 & test", session);
+    swprintf_s(expected, COUNTOF(expected), L"elevated=0 session=%lu arg=-b0 & test", session);
     bool ok = text && wcscmp(text, expected) == 0;
     print(L"%s %s: %s", ok ? L"PASS" : L"FAIL", label, text ? text : L"(no output)");
-    free(text);
-    free(data);
+    xfree(text);
+    xfree(data);
     return ok;
 }
 
@@ -615,12 +610,19 @@ static void test_activity_order(void)
     check(!fclose(file) && store_read_recent_activity(&history, rows, 100) == 100 &&
         !wcscmp(rows[0].message, L"0124") && !wcscmp(rows[99].message, L"0025"),
         L"An expanded activity window finds all 100 complete lines across multiple read boundaries");
-    free(rows);
+    xfree(rows);
     store_destroy(&history);
 }
 
 /* Only the transport tests use a socket. Bind an ephemeral loopback port for one response. */
-typedef struct LocalReply { SOCKET server; const char *text; int length; bool gzip_only; } LocalReply;
+typedef struct LocalReply
+{
+    SOCKET server;
+    const char *text;
+    int length;
+    bool gzip_only;
+    char request_line[128];
+} LocalReply;
 
 static DWORD WINAPI reply_once(void *state)
 {
@@ -645,6 +647,8 @@ static DWORD WINAPI reply_once(void *state)
         headers[used] = 0;
         if (strstr(headers, "\r\n\r\n")) break;
     }
+    size_t line = strcspn(headers, "\r\n");
+    if (line < COUNTOF(reply->request_line)) memcpy(reply->request_line, headers, line);
     reply->gzip_only = strstr(headers, "gzip") && !strstr(headers, "deflate");
     int length = reply->length;
     for (int sent = 0; sent < length;)
@@ -658,7 +662,8 @@ static DWORD WINAPI reply_once(void *state)
     return 0;
 }
 
-static HttpStatus loopback_bytes(const char *reply, size_t bytes, HttpRequest request, HttpResponse *response, bool *gzip_only)
+static HttpStatus loopback_path(const char *reply, size_t bytes, HttpRequest request, HttpResponse *response,
+    bool *gzip_only, const wchar_t *suffix, const char *expected)
 {
     struct sockaddr_in address = { 0 };
     address.sin_family = AF_INET;
@@ -669,7 +674,7 @@ static HttpStatus loopback_bytes(const char *reply, size_t bytes, HttpRequest re
         getsockname(local.server, (SOCKADDR *)&address, &length) || listen(local.server, 1))
         check(false, L"An isolated HTTP listener can start");
     wchar_t url[96];
-    swprintf_s(url, COUNTOF(url), L"http://127.0.0.1:%u/fixture", (unsigned)ntohs(address.sin_port));
+    swprintf_s(url, COUNTOF(url), L"http://127.0.0.1:%u%ls", (unsigned)ntohs(address.sin_port), suffix);
     request.url = url;
     request.timeout_ms = 3000;
     HANDLE worker = CreateThread(NULL, 0, reply_once, &local, 0, NULL);
@@ -679,7 +684,13 @@ static HttpStatus loopback_bytes(const char *reply, size_t bytes, HttpRequest re
     CloseHandle(worker);
     closesocket(local.server);
     if (gzip_only) *gzip_only = local.gzip_only;
+    if (expected) check(!strcmp(local.request_line, expected), L"The server receives the correct HTTP request target");
     return status;
+}
+
+static HttpStatus loopback_bytes(const char *reply, size_t bytes, HttpRequest request, HttpResponse *response, bool *gzip_only)
+{
+    return loopback_path(reply, bytes, request, response, gzip_only, L"/fixture", NULL);
 }
 
 static HttpStatus loopback(const char *reply, HttpRequest request, HttpResponse *response)
@@ -704,6 +715,18 @@ static void test_http(void)
     check(loopback(exact, request, &response) == HTTP_OK && response.status == 200 &&
         response.body_length == 5 && !memcmp(response.body, "hello", 6), L"An exact-size HTTP body has a separate terminator");
     http_response_free(&response);
+    static const struct { const wchar_t *suffix; const char *line; } paths[] = {
+        { L"", "GET / HTTP/1.1" },
+        { L"?q=two#omitted", "GET /?q=two HTTP/1.1" },
+        { L"/a/path?q=one&b=two", "GET /a/path?q=one&b=two HTTP/1.1" },
+        { L"/a/path?q=one#omitted", "GET /a/path?q=one HTTP/1.1" }
+    };
+    for (size_t i = 0; i < COUNTOF(paths); i++)
+    {
+        check(loopback_path(exact, sizeof(exact) - 1, request, &response, NULL, paths[i].suffix, paths[i].line) == HTTP_OK,
+            L"A loopback request with a path, query or fragment succeeds");
+        http_response_free(&response);
+    }
     bool gzip_only = false;
     check(loopback_bytes(compressed, sizeof(compressed) - 1, request, &response, &gzip_only) == HTTP_OK &&
         gzip_only && response.body_length == 5 && !memcmp(response.body, "hello", 6),
@@ -732,7 +755,7 @@ static void test_http(void)
     request.max_bytes--;
     check(loopback(stream, request, &response) == HTTP_E_TOO_LARGE && !response.body,
         L"A large streamed response one byte over the limit is discarded");
-    free(stream);
+    xfree(stream);
     request.max_bytes = 4;
     request.method = L"HEAD";
     check(loopback("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n", request, &response) == HTTP_OK &&
@@ -780,6 +803,10 @@ static void test_unchanged_preferences(void)
     HANDLE deny = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     check(deny != INVALID_HANDLE_VALUE && store_save_if_changed(&store, s, error, MSGN),
         L"Unchanged preferences need no temporary file");
+    str_copy(s->programs[APP_RADARR].api_key, KEYN, L"offline-test-temporary-edit");
+    str_copy(s->programs[APP_RADARR].api_key, KEYN, L"offline-test");
+    check(store_save_if_changed(&store, s, error, MSGN),
+        L"Restoring a key after typing a longer value avoids a needless write");
     check(!store_save_reviewed(&store, s, error, MSGN),
         L"An explicit save still checks that settings can be written");
     s->programs[APP_RADARR].api_key[0] = L'X';
@@ -796,7 +823,7 @@ static void test_unchanged_preferences(void)
         L"Read the saved theme before simulating an external edit");
     memcpy(strstr(data, "Dark"), "Test", 4);
     write_text(path, data);
-    free(data);
+    xfree(data);
     check(!store_save_if_changed(&store, s, error, MSGN), L"A same-size file edit invalidates the last save");
     check(DeleteFileW(path) && !store_save_if_changed(&store, s, error, MSGN),
         L"A missing settings file cannot count as saved");
@@ -808,7 +835,7 @@ static void test_unchanged_preferences(void)
     check(store.load_warning[0] && !store_save_if_changed(&store, s, error, MSGN),
         L"A load warning still requires explicit review");
     store_destroy(&store);
-    free(s);
+    xfree(s);
 }
 
 static void test_settings(void)
@@ -837,7 +864,7 @@ static void test_settings(void)
     char old_settings[4096];
     _snprintf_s(old_settings, sizeof(old_settings), _TRUNCATE,
         "{\"Programs\":[{\"Id\":3,\"ServerUrl\":\"http://localhost:8989\",\"ApiKey\":\"%s\"}]}", legacy);
-    free(data);
+    xfree(data);
     store_load(&store, loaded);
     check(wcscmp(loaded->programs[2].api_key, defaults->programs[2].api_key) == 0, L"API keys round-trip for the Windows user");
     check(wcscmp(defaults->programs[2].api_key, L"test-key-not-real-4321") == 0, L"Saving does not replace the in-memory API key");
@@ -846,7 +873,7 @@ static void test_settings(void)
     check(port && strstr(data, "dpapi2:"), L"Saved Radarr keys are protected for a specific address");
     memcpy(port, "localhost:9999", 14);
     write_text(path, data);
-    free(data);
+    xfree(data);
     store_load(&store, loaded);
     check(!loaded->programs[APP_RADARR].api_key[0] && store.load_warning[0] && !store_save(&store, loaded, error, COUNTOF(error)),
         L"Editing the saved server address cannot send its old key to a different port or silently replace it");
@@ -856,13 +883,13 @@ static void test_settings(void)
     check(!store_save(&store, loaded, error, COUNTOF(error)) &&
         file_read_all(path, 1 << 20, &data, &length) == FR_OK && !strcmp(data, "{ broken"),
         L"Startup discovery and other automatic saves preserve a damaged settings file");
-    free(data);
+    xfree(data);
     check(store_save_reviewed(&store, loaded, error, COUNTOF(error)) && !store.load_warning[0],
         L"An explicit save after review unlocks future saves");
     sub_path(path, COUNTOF(path), store.data_directory, L"settings.previous.json");
     check(file_read_all(path, 1 << 20, &data, &length) == FR_OK && !strcmp(data, "{ broken"),
         L"Recovery keeps the original settings as a single backup");
-    free(data);
+    xfree(data);
     str_copy(loaded->programs[APP_SONARR].server_url, URLN, L"https://user:secret@localhost:8989");
     check(!store_save(&store, loaded, error, COUNTOF(error)) && !wcsstr(error, L"secret"),
         L"Addresses containing passwords cannot be saved in clear text");
@@ -878,7 +905,7 @@ static void test_settings(void)
     check(!upgrade.load_warning[0] && !wcscmp(settings_program(loaded, APP_SONARR)->api_key, L"test-key-not-real-legacy") &&
         store_save(&upgrade, loaded, error, COUNTOF(error)) && file_read_all(path, 1 << 20, &data, &length) == FR_OK &&
         strstr(data, "dpapi2:") && !strstr(data, "dpapi:"), L"Existing Sonarr keys upgrade on save without re-entry");
-    free(data);
+    xfree(data);
     store_load(&upgrade, loaded);
     check(!upgrade.load_warning[0] && !wcscmp(settings_program(loaded, APP_SONARR)->api_key, L"test-key-not-real-legacy"),
         L"An upgraded key still works for the saved Sonarr address");
@@ -964,15 +991,19 @@ static void test_settings(void)
     wmemset(pad, L'x', 650);
     pad[650] = 0;
     for (int i = 0; i < 250; i++)
-        sb_appendf(&log_buf, L"{\"Time\":\"2026-11-01T00:00:%02d.0000000+00:00\",\"Application\":\"App\",\"Message\":\"row-%03d-%s\",\"IsError\":false}\r\n",
+    {
+        wchar_t row[1024];
+        swprintf_s(row, COUNTOF(row), L"{\"Time\":\"2026-11-01T00:00:%02d.0000000+00:00\",\"Application\":\"App\",\"Message\":\"row-%03d-%s\",\"IsError\":false}\r\n",
             i % 60, i, pad);
+        sb_append(&log_buf, row);
+    }
     /* Two final entries with identical timestamps; the later-written one must appear first. */
     sb_append(&log_buf, L"{\"Time\":\"2026-11-02T12:00:00.0000000+00:00\",\"Application\":\"App\",\"Message\":\"tie-first\",\"IsError\":false}\r\n");
     sb_append(&log_buf, L"{\"Time\":\"2026-11-02T12:00:00.0000000+00:00\",\"Application\":\"App\",\"Message\":\"tie-second\",\"IsError\":false}\r\n");
     size_t log_bytes = 0;
     char *log_utf8 = wide_to_utf8(log_buf.p, &log_bytes);
     check(log_bytes > 150000 && file_write_all(path, log_utf8, log_bytes), L"Large activity log is written for tail-read test");
-    free(log_utf8);
+    xfree(log_utf8);
     sb_free(&log_buf);
     entries = store_read_recent_activity(&big_log, read_back, 4);
     check(entries == 4 && wcscmp(read_back[0].message, L"tie-second") == 0 && wcscmp(read_back[1].message, L"tie-first") == 0,
@@ -1004,12 +1035,12 @@ static void test_settings(void)
     wchar_t *self_cmd = NULL;
     bool got_cmd = proc_command_line(GetCurrentProcessId(), &self_cmd);
     check(got_cmd && self_cmd && !str_blank(self_cmd), L"Native process command-line lookup reads the current process");
-    free(self_cmd);
+    xfree(self_cmd);
 
     store_destroy(&store);
     store_destroy(&upgrade);
-    free(defaults);
-    free(loaded);
+    xfree(defaults);
+    xfree(loaded);
 }
 
 typedef struct
@@ -1088,8 +1119,8 @@ static void test_parallel_checks(void)
     CloseHandle(probe.first);
     CloseHandle(probe.second);
     store_destroy(&store);
-    free(recorder);
-    free(settings);
+    xfree(recorder);
+    xfree(settings);
 }
 
 static void test_coordinator(void)
@@ -1290,9 +1321,9 @@ static void test_coordinator(void)
         L"Version labels are accepted and malformed versions are refused");
 
     store_destroy(&store);
-    free(settings);
-    free(loaded);
-    free(recorder);
+    xfree(settings);
+    xfree(loaded);
+    xfree(recorder);
 }
 
 static void test_discovery(void)
@@ -1315,7 +1346,7 @@ static void test_discovery(void)
         L"Local retrieval finds the key in the matching application's existing settings");
     check(!wcsstr(found->message, L"test-discovered-key"), L"Discovery status and diagnostic text do not reveal API keys");
     GetComputerNameW(computer, &size);
-    str_fmt(address, COUNTOF(address), L"http://%s:7878", computer);
+    swprintf_s(address, COUNTOF(address), L"http://%s:7878", computer);
     discover_api_key(APP_RADARR, address, root, found);
     check(found->found, L"This PC's exact computer name is supported for local retrieval");
     discover_api_key(APP_RADARR, L"http://other-computer.invalid:7878", root, found);
@@ -1341,7 +1372,7 @@ static void test_discovery(void)
     memset(large + 16, 'x', 1000000);
     strcpy_s(large + 1000016, 80, "</ApiKey></Config>");
     write_text(config, large);
-    free(large);
+    xfree(large);
     discover_api_key(APP_RADARR, L"http://localhost:7878", root, found);
     check(!found->found, L"Oversized configuration files are rejected before parsing");
     write_text(config, "\xEF\xBB\xBF<?xml version=\"1.0\"?>\r\n<!-- settings -->\r\n<Config>\r\n  <BindAddress>*</BindAddress>\r\n  <Port>7878</Port>\r\n"
@@ -1353,7 +1384,7 @@ static void test_discovery(void)
 
     sub_path(folder, COUNTOF(folder), directory, L"Pulsarr");
     sub_path(executable, COUNTOF(executable), folder, L"pulsarr-service.exe");
-    str_fmt(command, COUNTOF(command), L"\"%s\"", executable);
+    swprintf_s(command, COUNTOF(command), L"\"%s\"", executable);
     evaluate_pulsarr_setup(true, executable, true, true, command, L"startafterinstall,firewall", &setup);
     check(setup.supported && wcsstr(setup.message, L"no reinstall"), L"A matching official Pulsarr service with saved options satisfies the requirement as-is");
     evaluate_pulsarr_setup(false, L"", false, false, NULL, NULL, &setup);
@@ -1362,16 +1393,16 @@ static void test_discovery(void)
     check(!setup.supported, L"A Pulsarr installation without its Windows service needs setup");
     sub_path(folder, COUNTOF(folder), directory, L"Other");
     sub_path(other, COUNTOF(other), folder, L"pulsarr-service.exe");
-    str_fmt(command, COUNTOF(command), L"\"%s\"", other);
+    swprintf_s(command, COUNTOF(command), L"\"%s\"", other);
     evaluate_pulsarr_setup(true, executable, true, true, command, L"", &setup);
     check(!setup.supported, L"A service for a different Pulsarr copy cannot claim automatic-update support");
-    str_fmt(command, COUNTOF(command), L"\"%s\"", executable);
+    swprintf_s(command, COUNTOF(command), L"\"%s\"", executable);
     evaluate_pulsarr_setup(true, executable, true, true, command, NULL, &setup);
     check(!setup.supported, L"Pulsarr support requires saved installation choices so updates can preserve them");
-    str_fmt(command, COUNTOF(command), L"%s --service", executable);
+    swprintf_s(command, COUNTOF(command), L"%s --service", executable);
     evaluate_pulsarr_setup(true, executable, true, true, command, L"", &setup);
     check(setup.supported, L"A service command without quotes is matched up to its program name");
-    free(found);
+    xfree(found);
 }
 
 static void test_usage(void)
@@ -1521,6 +1552,15 @@ static void test_usage(void)
         L"Arr checks preserve URL base paths and recognize a newer release");
     check(http->authenticated == 2 && http->posts == 0, L"Read-only provider checks authenticate without posting an update command");
     UpdateResult before = *result;
+    str_copy(program->api_key, KEYN, L"test-token\r\nAnother: value");
+    provider.check(provider.context, program, deadline, result);
+    check(http->path_count == 2 && result->state == STATE_ERROR,
+        L"A key containing a line break is rejected before sending a request");
+    str_copy(program->api_key, KEYN, L"  test-token \t");
+    provider.check(provider.context, program, deadline, result);
+    check(http->authenticated == 4 && http->path_count == 4 && !http->posts && result->state == STATE_UPDATE_AVAILABLE,
+        L"Both provider requests use the same trimmed key");
+    str_copy(program->api_key, KEYN, L"test-token");
     http->commands = "[{\"name\":\"MoviesSearch\",\"status\":\"started\"}]";
 #ifdef MCU_DEV
     for (int id = 0; id < APP_COUNT; id++)
@@ -1534,7 +1574,7 @@ static void test_usage(void)
     }
 #else
     wchar_t lock_name[128];
-    str_fmt(lock_name, COUNTOF(lock_name), L"Local\\MCU.Tests.Provider.%lu", GetCurrentProcessId());
+    swprintf_s(lock_name, COUNTOF(lock_name), L"Local\\MCU.Tests.Provider.%lu", GetCurrentProcessId());
     providers.install_lock_name = lock_name;
     HANDLE active = installer_lock(lock_name);
     int requests = http->path_count;
@@ -1567,12 +1607,12 @@ static void test_usage(void)
     check(result->state == STATE_ERROR && http->path_count == 0 && !wcsstr(result->message, L"secret"),
         L"Embedded URL credentials are rejected before sending requests");
 
-    free(http);
-    free(sab);
-    free(found);
-    free(program);
-    free(url);
-    free(result);
+    xfree(http);
+    xfree(sab);
+    xfree(found);
+    xfree(program);
+    xfree(url);
+    xfree(result);
 }
 
 /* A temporary copy of the test program acts as setup. It only checks arguments
@@ -1703,7 +1743,7 @@ static void test_self_update(void)
     check(parse_release_text("{\"tag_name\":\"v0.1.0\",\"prerelease\":false}", L"0.2.4", &info) == SELF_UPDATE_FAILED &&
         parse_release_text("{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":\"false\"}", L"0.2.4", &info) == SELF_UPDATE_FAILED,
         L"Missing or incorrectly typed release flags cannot pass as a stable release");
-    free(defaults);
+    xfree(defaults);
 }
 
 /* A small file last changed some hours ago. */
@@ -1842,16 +1882,16 @@ static void test_install_safety(void)
         for (int i = 0; launched && i < 200; i++)
         {
             if (file_read_all(marker, 4096, &marker_data, &marker_len) == FR_OK && marker_len > 0) break;
-            free(marker_data);
+            xfree(marker_data);
             marker_data = NULL;
             Sleep(50);
         }
         wchar_t *marker_text = marker_data ? utf8_to_wide(marker_data, (int)marker_len) : NULL;
-        str_fmt(expected_line, COUNTOF(expected_line), L"elevated=0 session=%lu arg=-b0 & custom arg", session);
+        swprintf_s(expected_line, COUNTOF(expected_line), L"elevated=0 session=%lu arg=-b0 & custom arg", session);
         check(launched && marker_text && wcscmp(marker_text, expected_line) == 0,
             L"A captured restart token launches an updated app with standard permissions and preserved arguments");
-        free(marker_text);
-        free(marker_data);
+        xfree(marker_text);
+        xfree(marker_data);
         CloseHandle(token);
     }
     if (is_administrator())
@@ -1899,8 +1939,8 @@ static void test_install_safety(void)
 
     /* A second copy of this test holds the inherited lock until signaled. No installer is run. */
     new_guid_text(guid, COUNTOF(guid));
-    str_fmt(name, COUNTOF(name), L"Local\\MCU.Tests.Install.%s", guid);
-    str_fmt(event_name, COUNTOF(event_name), L"Local\\MCU.Tests.Done.%s", guid);
+    swprintf_s(name, COUNTOF(name), L"Local\\MCU.Tests.Install.%s", guid);
+    swprintf_s(event_name, COUNTOF(event_name), L"Local\\MCU.Tests.Done.%s", guid);
     HANDLE lock = installer_lock(name), done = CreateEventW(NULL, TRUE, FALSE, event_name);
     const wchar_t *args[] = { L"--wait-for-test", event_name };
     DWORD code = 0;
@@ -1921,7 +1961,11 @@ static void test_install_safety(void)
 
     char *script;
     size_t length;
-    check(file_read_all(MCU_INSTALL_SCRIPT, 1024 * 1024, &script, &length) == FR_OK,
+    wchar_t test_dir[PATHN], project[PATHN], installer[PATHN];
+    path_dirname(test_dir, PATHN, _CRT_WIDE(__FILE__));
+    path_dirname(project, PATHN, test_dir);
+    path_join(installer, PATHN, project, L"Installer\\MediaCenterUpdater.iss");
+    check(file_read_all(installer, 1024 * 1024, &script, &length) == FR_OK,
         L"The packaging script is available for upgrade checks");
     _strlwr_s(script, length + 1);
     bool safe = !strstr(script, "deltree") && !strstr(script, "[installdelete]") && strstr(script, "curstep <> sspostinstall");
@@ -1938,7 +1982,7 @@ static void test_install_safety(void)
         deletions++;
     }
     check(safe && deletions == 4, L"Legacy upgrade cleanup only deletes named updater files after installation");
-    free(script);
+    xfree(script);
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -1959,11 +2003,11 @@ int wmain(int argc, wchar_t **argv)
         }
         ProcessIdToSessionId(GetCurrentProcessId(), &session);
         wchar_t line[512];
-        str_fmt(line, COUNTOF(line), L"elevated=%d session=%lu arg=%s", elevated ? 1 : 0, session, argv[3]);
+        swprintf_s(line, COUNTOF(line), L"elevated=%d session=%lu arg=%s", elevated ? 1 : 0, session, argv[3]);
         size_t len = 0;
         char *utf8 = wide_to_utf8(line, &len);
         bool written = file_write_all(argv[2], utf8, len);
-        free(utf8);
+        xfree(utf8);
         return written ? 0 : 1;
     }
     if (argc == 3 && !wcscmp(argv[1], L"--wait-for-test"))

@@ -1,0 +1,88 @@
+[package]
+name = "media-center-updater"
+version = "0.4.7"
+edition = "2021"
+publish = false
+# Tests/rust.rs is a unit-test module. Windows also sees it as tests/rust.rs.
+autotests = false
+
+[[bin]]
+name = "MediaCenterUpdater"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lib]
+name = "updater"
+doctest = false
+
+[features]
+# Uses an isolated profile and cannot install or change the Windows startup task.
+dev = []
+# Exposes the core to the standalone compatibility tests.
+harness = []
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Wmi",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Optional full-window benchmark. These APIs are used only by the test driver.
+[[example]]
+name = "desktop"
+path = "Tests/desktop.rs"
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_ProcessStatus",
+    "Win32_System_StationsAndDesktops",
+] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+strip = "symbols"
