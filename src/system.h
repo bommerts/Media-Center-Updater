@@ -22,7 +22,14 @@ typedef struct ProcResult { DWORD exit_code; char *output; size_t output_length;
    returned in `result->output`, to free with free(). A program that times out is only ended when asked. */
 ProcStatus proc_run(const wchar_t *program, const wchar_t *const *arguments, int count, DWORD timeout_ms,
     bool capture, bool kill_on_timeout, ProcResult *result);
-bool proc_restart(HANDLE token, const wchar_t *program, const wchar_t *const *arguments, int count, const wchar_t *directory);
+/* Starts an updated app using a verified standard (non-elevated) token. Falls back to a temporary
+   LeastPrivilege InteractiveToken scheduled task if CreateProcessWithTokenW fails while elevated.
+   When `detail` is provided, receives a short diagnostic summary on failure. */
+bool proc_restart(HANDLE token, const wchar_t *program, const wchar_t *const *arguments, int count,
+    const wchar_t *directory, wchar_t *detail, size_t detail_cap);
+/* Builds the Task Scheduler XML for a LeastPrivilege interactive restart fallback. */
+bool proc_restart_task_xml(StrBuf *xml, const wchar_t *sid, const wchar_t *program,
+    const wchar_t *const *arguments, int count, const wchar_t *directory);
 
 #define INSTALL_LOCK L"Global\\MediaCenterUpdater.Install"
 /* A named handle held by both the updater and setup, even if the updater exits or stops waiting. */

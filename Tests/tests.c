@@ -5,6 +5,7 @@
 #include "../src/providers.h"
 #include "../src/selfupdate.h"
 #include "../src/system.h"
+#include "../src/xml.h"
 #include <stdio.h>
 
 static int passed;
@@ -367,6 +368,68 @@ static int inspect_self_update(const wchar_t *version)
     print(L"Downloaded and verified %llu bytes.", ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow);
     remove_tree(folder);
     return 0;
+}
+
+static bool verify_restart_for_pid(DWORD pid, const wchar_t *label, const wchar_t *folder)
+{
+    wchar_t exe[PATHN], exe_dir[PATHN], marker[PATHN], detail[256] = L"", expected[256];
+    DWORD session = 0;
+    app_exe_path(exe, COUNTOF(exe));
+    path_dirname(exe_dir, COUNTOF(exe_dir), exe);
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    HANDLE token = proc_restart_token(pid);
+    if (!token)
+    {
+        print(L"FAIL %s: proc_restart_token(%lu) failed (error %lu)", label, pid, GetLastError());
+        return false;
+    }
+    str_fmt(marker, COUNTOF(marker), L"%s\\%s.txt", folder, label);
+    const wchar_t *args[] = { L"--check-restart", marker, L"-b0 & test" };
+    bool launched = proc_restart(token, exe, args, COUNTOF(args), exe_dir, detail, COUNTOF(detail));
+    CloseHandle(token);
+    if (!launched)
+    {
+        print(L"FAIL %s: proc_restart failed (%s)", label, detail);
+        return false;
+    }
+    char *data = NULL;
+    size_t len = 0;
+    for (int i = 0; i < 200; i++)
+    {
+        if (file_read_all(marker, 4096, &data, &len) == FR_OK && len > 0) break;
+        free(data);
+        data = NULL;
+        Sleep(50);
+    }
+    wchar_t *text = data ? utf8_to_wide(data, (int)len) : NULL;
+    str_fmt(expected, COUNTOF(expected), L"elevated=0 session=%lu arg=-b0 & test", session);
+    bool ok = text && wcscmp(text, expected) == 0;
+    print(L"%s %s: %s", ok ? L"PASS" : L"FAIL", label, text ? text : L"(no output)");
+    free(text);
+    free(data);
+    return ok;
+}
+
+static int inspect_restart(void)
+{
+    wchar_t temp[PATHN], guid[40], folder[PATHN];
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    print(L"Parent: pid=%lu session=%lu admin=%d", GetCurrentProcessId(), session, is_administrator() ? 1 : 0);
+    GetTempPathW(PATHN, temp);
+    new_guid_text(guid, COUNTOF(guid));
+    path_join(folder, COUNTOF(folder), temp, L"MediaCenterUpdater.Tests");
+    path_join(folder, COUNTOF(folder), folder, guid);
+    if (!dir_create(folder)) { print(L"FAIL could not create temp folder"); return 1; }
+
+    bool ok = verify_restart_for_pid(GetCurrentProcessId(), L"self", folder);
+    DWORD ids[2];
+    if (proc_find(L"SABnzbd", ids, COUNTOF(ids)) >= 1)
+        ok = verify_restart_for_pid(ids[0], L"sabnzbd", folder) && ok;
+    if (proc_find(L"Plex Media Server", ids, COUNTOF(ids)) >= 1)
+        ok = verify_restart_for_pid(ids[0], L"plex", folder) && ok;
+    remove_tree(folder);
+    return ok ? 0 : 1;
 }
 
 /* ---- The test suite ---- */
@@ -1231,19 +1294,91 @@ static void test_install_safety(void)
     check(service_attempts == 3 && wcsstr(result.message, L"Windows Services") && wcsstr(result.message, L"Version check failed"),
         L"Failed service recovery reports both the recovery problem and the original error");
 
+    wchar_t exe[PATHN], exe_dir[PATHN], guid[40], name[128], event_name[128], detail[256];
+    app_exe_path(exe, PATHN);
+    path_dirname(exe_dir, COUNTOF(exe_dir), exe);
+
     HANDLE token = proc_restart_token(GetCurrentProcessId());
     TOKEN_ELEVATION elevation;
     DWORD bytes;
     check((!token && is_administrator()) || (token &&
         GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes) && !elevation.TokenIsElevated),
         L"Restart tokens must be non-elevated, even when the parent runs as administrator");
-    if (token) CloseHandle(token);
-    check(!proc_restart_token(0) && !proc_restart(NULL, L"missing.exe", NULL, 0, NULL),
-        L"No ordinary restart token means no fallback to an administrator launch");
+    check(!proc_restart_token(0) && !proc_restart(NULL, exe, NULL, 0, NULL, detail, COUNTOF(detail)) && detail[0],
+        L"No ordinary restart token means no fallback to an administrator launch, with a diagnostic detail");
+    if (token)
+    {
+        wchar_t marker[PATHN], expected_line[256];
+        DWORD session = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        sub_path(marker, COUNTOF(marker), directory, L"restarted.txt");
+        const wchar_t *restart_args[] = { L"--check-restart", marker, L"-b0 & custom arg" };
+        detail[0] = 0;
+        check(!proc_restart(token, L"C:\\nonexistent-mcu-missing.exe", NULL, 0, exe_dir, detail, COUNTOF(detail)) && detail[0],
+            L"Restarting a missing executable fails cleanly with a diagnostic detail");
+        detail[0] = 0;
+        bool launched = proc_restart(token, exe, restart_args, COUNTOF(restart_args), exe_dir, detail, COUNTOF(detail));
+        char *marker_data = NULL;
+        size_t marker_len = 0;
+        for (int i = 0; launched && i < 200; i++)
+        {
+            if (file_read_all(marker, 4096, &marker_data, &marker_len) == FR_OK && marker_len > 0) break;
+            free(marker_data);
+            marker_data = NULL;
+            Sleep(50);
+        }
+        wchar_t *marker_text = marker_data ? utf8_to_wide(marker_data, (int)marker_len) : NULL;
+        str_fmt(expected_line, COUNTOF(expected_line), L"elevated=0 session=%lu arg=-b0 & custom arg", session);
+        check(launched && marker_text && wcscmp(marker_text, expected_line) == 0,
+            L"A captured restart token launches an updated app with standard permissions and preserved arguments");
+        free(marker_text);
+        free(marker_data);
+        CloseHandle(token);
+    }
+    if (is_administrator())
+    {
+        HANDLE self_token = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &self_token))
+        {
+            detail[0] = 0;
+            check(!proc_restart(self_token, exe, NULL, 0, exe_dir, detail, COUNTOF(detail)) && detail[0],
+                L"An administrator token is always refused by proc_restart");
+            CloseHandle(self_token);
+        }
+    }
+
+    StrBuf task_xml;
+    sb_init(&task_xml);
+    const wchar_t *task_args[] = { L"-b0", L"-f", L"C:\\Data & Logs\\sabnzbd.ini" };
+    check(proc_restart_task_xml(&task_xml, L"S-1-5-21-1-2-3-1000", L"C:\\Program Files\\SABnzbd\\SABnzbd.exe",
+            task_args, COUNTOF(task_args), L"C:\\Program Files\\SABnzbd"),
+        L"The fallback restart task XML builds for apps with spaced and special-character arguments");
+    XmlDoc *task_doc = xml_parse_text(task_xml.p);
+    const XmlNode *principal = task_doc ? xml_child(xml_child(task_doc->root, L"Principals"), L"Principal") : NULL;
+    const XmlNode *exec = task_doc ? xml_child(xml_child(task_doc->root, L"Actions"), L"Exec") : NULL;
+    check(task_doc && principal && exec &&
+        wcscmp(xml_child(principal, L"LogonType")->text, L"InteractiveToken") == 0 &&
+        wcscmp(xml_child(principal, L"RunLevel")->text, L"LeastPrivilege") == 0 &&
+        wcscmp(xml_child(principal, L"UserId")->text, L"S-1-5-21-1-2-3-1000") == 0 &&
+        wcscmp(xml_child(exec, L"Command")->text, L"C:\\Program Files\\SABnzbd\\SABnzbd.exe") == 0 &&
+        wcscmp(xml_child(exec, L"Arguments")->text, L"-b0 -f \"C:\\Data & Logs\\sabnzbd.ini\"") == 0 &&
+        wcscmp(xml_child(exec, L"WorkingDirectory")->text, L"C:\\Program Files\\SABnzbd") == 0,
+        L"The fallback restart task XML uses InteractiveToken and LeastPrivilege and preserves escaped arguments");
+    xml_free(task_doc);
+    task_xml.len = 0;
+    check(proc_restart_task_xml(&task_xml, L"S-1-5-21-1-2-3-1000", L"C:\\App\\Plex.exe", NULL, 0, NULL),
+        L"The fallback restart task XML supports apps with no extra arguments");
+    task_doc = xml_parse_text(task_xml.p);
+    exec = task_doc ? xml_child(xml_child(task_doc->root, L"Actions"), L"Exec") : NULL;
+    check(task_doc && exec && !xml_child(exec, L"Arguments") && !xml_child(exec, L"WorkingDirectory"),
+        L"Empty arguments and working directory are omitted from fallback task XML");
+    xml_free(task_doc);
+    task_xml.len = 0;
+    check(!proc_restart_task_xml(&task_xml, L"S-1-5-21-1-2-3-1000", L"C:\\App\\Bad\nPath.exe", NULL, 0, NULL),
+        L"Control characters are rejected when building fallback task XML");
+    sb_free(&task_xml);
 
     /* A second copy of this test holds the inherited lock until signaled. No installer is run. */
-    wchar_t exe[PATHN], guid[40], name[128], event_name[128];
-    app_exe_path(exe, PATHN);
     new_guid_text(guid, COUNTOF(guid));
     str_fmt(name, COUNTOF(name), L"Local\\MCU.Tests.Install.%s", guid);
     str_fmt(event_name, COUNTOF(event_name), L"Local\\MCU.Tests.Done.%s", guid);
@@ -1289,6 +1424,27 @@ static void test_install_safety(void)
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 4 && !wcscmp(argv[1], L"--check-restart"))
+    {
+        DWORD session = 0, size = 0;
+        HANDLE self_token = NULL;
+        TOKEN_ELEVATION elevation = { 0 };
+        bool elevated = is_administrator();
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self_token))
+        {
+            if (GetTokenInformation(self_token, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated)
+                elevated = true;
+            CloseHandle(self_token);
+        }
+        ProcessIdToSessionId(GetCurrentProcessId(), &session);
+        wchar_t line[512];
+        str_fmt(line, COUNTOF(line), L"elevated=%d session=%lu arg=%s", elevated ? 1 : 0, session, argv[3]);
+        size_t len = 0;
+        char *utf8 = wide_to_utf8(line, &len);
+        bool written = file_write_all(argv[2], utf8, len);
+        free(utf8);
+        return written ? 0 : 1;
+    }
     if (argc == 3 && !wcscmp(argv[1], L"--wait-for-test"))
     {
         HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
@@ -1303,6 +1459,7 @@ int wmain(int argc, wchar_t **argv)
         if (wcscmp(argv[i], L"--inspect-local") == 0) return inspect_local();
         if (wcscmp(argv[i], L"--inspect-usage") == 0) return inspect_usage();
         if (wcscmp(argv[i], L"--inspect-pulsarr-key") == 0) return inspect_pulsarr_key();
+        if (wcscmp(argv[i], L"--inspect-restart") == 0) return inspect_restart();
     }
     if (argc == 3 && wcscmp(argv[1], L"--inspect-self-update") == 0) return inspect_self_update(argv[2]);
 

@@ -1,4 +1,5 @@
 #include "system.h"
+#include "xml.h"
 #include <bcrypt.h>
 #include <sddl.h>
 #include <shellapi.h>
@@ -10,6 +11,10 @@
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(status) (((NTSTATUS)(status)) >= 0)
 #endif
+
+#define TASK_NAMESPACE L"http://schemas.microsoft.com/windows/2004/02/mit/task"
+/* CreateProcessWithTokenW calls Secondary Logon, which adjusts default DACL and session ID on the primary token. */
+#define RESTART_TOKEN_ACCESS (TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID)
 
 /* ---- Processes ---- */
 
@@ -89,10 +94,8 @@ bool proc_command_line(DWORD id, wchar_t **out)
     return ok;
 }
 
-static TOKEN_USER *token_user(HANDLE process)
+static TOKEN_USER *token_user_from_token(HANDLE token)
 {
-    HANDLE token;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return NULL;
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, NULL, 0, &size);
     TOKEN_USER *user = size ? xalloc(size) : NULL;
@@ -101,8 +104,26 @@ static TOKEN_USER *token_user(HANDLE process)
         free(user);
         user = NULL;
     }
+    return user;
+}
+
+static TOKEN_USER *token_user(HANDLE process)
+{
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return NULL;
+    TOKEN_USER *user = token_user_from_token(token);
     CloseHandle(token);
     return user;
+}
+
+static bool token_same_user(HANDLE token)
+{
+    TOKEN_USER *target = token ? token_user_from_token(token) : NULL;
+    TOKEN_USER *current = token_user(GetCurrentProcess());
+    bool same = target && current && EqualSid(target->User.Sid, current->User.Sid);
+    free(target);
+    free(current);
+    return same;
 }
 
 static bool standard_token(HANDLE token)
@@ -113,33 +134,99 @@ static bool standard_token(HANDLE token)
         !elevation.TokenIsElevated;
 }
 
+static bool self_is_standard_token(void)
+{
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    bool standard = standard_token(token);
+    CloseHandle(token);
+    return standard;
+}
+
+static HANDLE duplicate_standard_token(HANDLE source, DWORD *last_error)
+{
+    HANDLE restart = NULL;
+    if (!standard_token(source)) return NULL;
+    if (!DuplicateTokenEx(source, RESTART_TOKEN_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &restart))
+    {
+        if (last_error) *last_error = GetLastError();
+        return NULL;
+    }
+    if (!standard_token(restart))
+    {
+        CloseHandle(restart);
+        return NULL;
+    }
+    return restart;
+}
+
+static HANDLE session_shell_restart_token(DWORD current_session, PSID current_user, DWORD *last_error)
+{
+    DWORD ids[16];
+    int count = proc_find(L"explorer", ids, COUNTOF(ids));
+    for (int i = 0; i < count && i < (int)COUNTOF(ids); i++)
+    {
+        DWORD session;
+        if (!ProcessIdToSessionId(ids[i], &session) || session != current_session) continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ids[i]);
+        if (!process) continue;
+        TOKEN_USER *owner = token_user(process);
+        bool same = owner && EqualSid(owner->User.Sid, current_user);
+        free(owner);
+        HANDLE original = NULL, restart = NULL;
+        if (same && OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &original))
+        {
+            restart = duplicate_standard_token(original, last_error);
+            CloseHandle(original);
+        }
+        CloseHandle(process);
+        if (restart) return restart;
+    }
+    return NULL;
+}
+
 HANDLE proc_restart_token(DWORD id)
 {
-    DWORD session, current_session;
-    if (!ProcessIdToSessionId(id, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &current_session) ||
-        session != current_session) return NULL;
+    DWORD session, current_session, error = 0;
+    SetLastError(0);
+    if (!id || !ProcessIdToSessionId(id, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &current_session) ||
+        session != current_session)
+    {
+        SetLastError(0);
+        return NULL;
+    }
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
     if (!process) return NULL;
     TOKEN_USER *owner = token_user(process), *current = token_user(GetCurrentProcess());
     bool same = owner && current && EqualSid(owner->User.Sid, current->User.Sid);
+    HANDLE original = NULL, restart = NULL;
+    if (same)
+    {
+        if (OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &original))
+        {
+            restart = duplicate_standard_token(original, &error);
+            if (!restart && !standard_token(original))
+            {
+                /* An elevated app's linked token often has identification level only without SeTcbPrivilege.
+                   Try it first, then fall back to the signed-in user's desktop shell in this same session.
+                   Never fall back to the updater's elevated token. */
+                TOKEN_LINKED_TOKEN linked = { 0 };
+                DWORD size;
+                if (GetTokenInformation(original, TokenLinkedToken, &linked, sizeof(linked), &size) && linked.LinkedToken)
+                {
+                    restart = duplicate_standard_token(linked.LinkedToken, &error);
+                    CloseHandle(linked.LinkedToken);
+                }
+                if (!restart) restart = session_shell_restart_token(current_session, current->User.Sid, &error);
+            }
+            CloseHandle(original);
+        }
+        else error = GetLastError();
+    }
     free(owner);
     free(current);
-    HANDLE original = NULL, restart = NULL;
-    if (same && OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &original))
-    {
-        HANDLE source = original;
-        TOKEN_LINKED_TOKEN linked = { 0 };
-        DWORD size;
-        /* A previously elevated app may have a matching standard token. Never fall back to the updater's token. */
-        if (!standard_token(original) && GetTokenInformation(original, TokenLinkedToken, &linked, sizeof(linked), &size))
-            source = linked.LinkedToken;
-        if (standard_token(source))
-            DuplicateTokenEx(source, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, NULL,
-                SecurityImpersonation, TokenPrimary, &restart);
-        if (linked.LinkedToken) CloseHandle(linked.LinkedToken);
-        CloseHandle(original);
-    }
     CloseHandle(process);
+    if (!restart) SetLastError(same ? error : 0);
     return restart;
 }
 
@@ -279,19 +366,196 @@ ProcStatus proc_run(const wchar_t *program, const wchar_t *const *arguments, int
     return status;
 }
 
-bool proc_restart(HANDLE token, const wchar_t *program, const wchar_t *const *arguments, int count, const wchar_t *directory)
+static void enable_privilege(const wchar_t *name)
 {
-    if (!standard_token(token)) return false;
+    HANDLE token;
+    TOKEN_PRIVILEGES priv;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+    if (LookupPrivilegeValueW(NULL, name, &priv.Privileges[0].Luid))
+    {
+        priv.PrivilegeCount = 1;
+        priv.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(token, FALSE, &priv, sizeof(priv), NULL, NULL);
+    }
+    CloseHandle(token);
+}
+
+static void append_xml_element(StrBuf *xml, const wchar_t *name, const wchar_t *text)
+{
+    sb_appendf(xml, L"<%s>", name);
+    xml_escape(xml, text);
+    sb_appendf(xml, L"</%s>", name);
+}
+
+bool proc_restart_task_xml(StrBuf *xml, const wchar_t *sid, const wchar_t *program,
+    const wchar_t *const *arguments, int count, const wchar_t *directory)
+{
+    if (!sid || !*sid || !program || !*program || str_has_control(sid) || str_has_control(program)) return false;
+    if (directory && *directory && str_has_control(directory)) return false;
+    StrBuf joined;
+    sb_init(&joined);
+    for (int i = 0; i < count; i++)
+    {
+        if (!arguments || !arguments[i] || str_has_control(arguments[i]))
+        {
+            sb_free(&joined);
+            return false;
+        }
+        proc_append_argument(&joined, arguments[i]);
+    }
+    sb_append(xml, L"<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"" TASK_NAMESPACE L"\">"
+        L"<RegistrationInfo><Description>Restart an updated application with standard permissions.</Description></RegistrationInfo>"
+        L"<Principals><Principal id=\"Author\">");
+    append_xml_element(xml, L"UserId", sid);
+    sb_append(xml, L"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+        L"<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+        L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>false</AllowHardTerminate>"
+        L"<StartWhenAvailable>false</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>"
+        L"<Actions Context=\"Author\"><Exec>");
+    append_xml_element(xml, L"Command", program);
+    if (joined.len) append_xml_element(xml, L"Arguments", joined.p);
+    if (directory && *directory) append_xml_element(xml, L"WorkingDirectory", directory);
+    sb_append(xml, L"</Exec></Actions></Task>");
+    sb_free(&joined);
+    return true;
+}
+
+static bool restart_via_task(const wchar_t *program, const wchar_t *const *arguments, int count,
+    const wchar_t *directory, wchar_t *detail, size_t detail_cap)
+{
+    wchar_t sid[200], guid[40], task_name[128], folder[MAX_PATH], temporary[MAX_PATH] = L"";
+    wchar_t system[PATHN], schtasks[PATHN];
+    if (!current_user_sid(sid, COUNTOF(sid)))
+    {
+        str_copy(detail, detail_cap, L"user SID unavailable");
+        return false;
+    }
+    StrBuf xml;
+    sb_init(&xml);
+    bool built = proc_restart_task_xml(&xml, sid, program, arguments, count, directory);
+    if (!built)
+    {
+        sb_free(&xml);
+        str_copy(detail, detail_cap, L"task XML invalid");
+        return false;
+    }
+    /* schtasks.exe requires UTF-16LE with a byte order mark. */
+    size_t bytes = (xml.len + 1) * sizeof(wchar_t);
+    wchar_t *content = xalloc(bytes);
+    content[0] = 0xFEFF;
+    memcpy(content + 1, xml.p, xml.len * sizeof(wchar_t));
+    sb_free(&xml);
+    bool written = GetTempPathW(MAX_PATH, folder) && GetTempFileNameW(folder, L"mcu", 0, temporary) &&
+        file_write_all(temporary, content, bytes);
+    free(content);
+    if (!written)
+    {
+        if (temporary[0]) DeleteFileW(temporary);
+        str_copy(detail, detail_cap, L"temp XML write failed");
+        return false;
+    }
+
+    new_guid_text(guid, COUNTOF(guid));
+    str_fmt(task_name, COUNTOF(task_name), L"Media Center Updater Restart %s", guid);
+    folder_system(system, COUNTOF(system));
+    path_join(schtasks, COUNTOF(schtasks), system, L"schtasks.exe");
+
+    ProcResult result;
+    const wchar_t *create_args[] = { L"/Create", L"/TN", task_name, L"/XML", temporary, L"/F" };
+    ProcStatus status = proc_run(schtasks, create_args, COUNTOF(create_args), 15000, false, true, &result);
+    DeleteFileW(temporary);
+    if (status != PROC_OK || result.exit_code != 0)
+    {
+        if (status == PROC_TIMED_OUT) str_copy(detail, detail_cap, L"task create timed out");
+        else if (status != PROC_OK) str_copy(detail, detail_cap, L"schtasks could not start");
+        else str_fmt(detail, detail_cap, L"task create exit %lu", result.exit_code);
+        return false;
+    }
+
+    const wchar_t *run_args[] = { L"/Run", L"/TN", task_name };
+    status = proc_run(schtasks, run_args, COUNTOF(run_args), 15000, false, true, &result);
+    bool ok = status == PROC_OK && result.exit_code == 0;
+    if (ok)
+    {
+        /* Let Task Scheduler finish launching the action before removing the one-shot registration. */
+        Sleep(500);
+    }
+    else if (status == PROC_TIMED_OUT) str_copy(detail, detail_cap, L"task run timed out");
+    else if (status != PROC_OK) str_copy(detail, detail_cap, L"task run could not start");
+    else str_fmt(detail, detail_cap, L"task run exit %lu", result.exit_code);
+
+    const wchar_t *delete_args[] = { L"/Delete", L"/TN", task_name, L"/F" };
+    proc_run(schtasks, delete_args, COUNTOF(delete_args), 15000, false, true, &result);
+    return ok;
+}
+
+bool proc_restart(HANDLE token, const wchar_t *program, const wchar_t *const *arguments, int count,
+    const wchar_t *directory, wchar_t *detail, size_t detail_cap)
+{
+    if (detail && detail_cap) detail[0] = 0;
+    if (!program || !*program)
+    {
+        if (detail && detail_cap) str_copy(detail, detail_cap, L"missing executable path");
+        return false;
+    }
+    if (!standard_token(token))
+    {
+        if (detail && detail_cap) str_copy(detail, detail_cap, L"no standard user token");
+        return false;
+    }
+    if (!token_same_user(token))
+    {
+        if (detail && detail_cap) str_copy(detail, detail_cap, L"token belongs to a different user");
+        return false;
+    }
+    if (!file_exists(program))
+    {
+        if (detail && detail_cap) str_copy(detail, detail_cap, L"executable not found");
+        return false;
+    }
+
     StrBuf command_line;
     build_command_line(&command_line, program, arguments, count);
     STARTUPINFOW startup = { sizeof(startup) };
     PROCESS_INFORMATION process = { 0 };
-    BOOL started = CreateProcessWithTokenW(token, 0, program, command_line.p, CREATE_NO_WINDOW, NULL, directory, &startup, &process);
+
+    if (!is_administrator() && self_is_standard_token())
+    {
+        BOOL started = CreateProcessW(program, command_line.p, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+            NULL, directory, &startup, &process);
+        DWORD error = started ? 0 : GetLastError();
+        sb_free(&command_line);
+        if (!started)
+        {
+            if (detail && detail_cap) str_fmt(detail, detail_cap, L"error %lu", error);
+            return false;
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return true;
+    }
+
+    enable_privilege(SE_IMPERSONATE_NAME);
+    BOOL started = CreateProcessWithTokenW(token, 0, program, command_line.p, CREATE_NO_WINDOW,
+        NULL, directory, &startup, &process);
+    DWORD token_error = started ? 0 : GetLastError();
     sb_free(&command_line);
-    if (!started) return false;
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return true;
+    if (started)
+    {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return true;
+    }
+
+    /* Fall back to a one-shot LeastPrivilege interactive task if Secondary Logon is unavailable. */
+    wchar_t task_detail[128] = L"";
+    if (restart_via_task(program, arguments, count, directory, task_detail, COUNTOF(task_detail)))
+        return true;
+
+    if (detail && detail_cap)
+        str_fmt(detail, detail_cap, L"token launch error %lu; %s", token_error,
+            task_detail[0] ? task_detail : L"task fallback failed");
+    return false;
 }
 
 HANDLE installer_lock(const wchar_t *name)

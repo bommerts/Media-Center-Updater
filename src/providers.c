@@ -742,7 +742,13 @@ static bool get_running_application(const wchar_t *name, const wchar_t *executab
         return err_set(err, ERR_PROVIDER, L"The running application does not match its Windows installation. Close the separate copy before updating.");
     *restart_token = proc_restart_token(ids[0]);
     if (!*restart_token)
+    {
+        DWORD error = GetLastError();
+        if (error)
+            return err_set(err, ERR_PROVIDER,
+                L"The app cannot be restarted as a standard user in this Windows session (error %lu). Close it before updating.", error);
         return err_set(err, ERR_PROVIDER, L"The app cannot be restarted as a standard user in this Windows session. Close it before updating.");
+    }
 
     /* Preserve command-line configuration such as SABnzbd's custom data-file argument.
        Read directly from Windows first; fall back to PowerShell only if that call is unavailable. */
@@ -1051,15 +1057,32 @@ static bool install_windows(Providers *providers, const ProgramSettings *setting
 
     if (running && !is_expected_process_running(process_name, after->executable))
     {
-        wchar_t directory[PATHN];
+        wchar_t directory[PATHN], detail[256] = L"";
         path_dirname(directory, COUNTOF(directory), after->executable);
-        if (!proc_restart(restart_token, after->executable, (const wchar_t *const *)(running + 1), running_count - 1, directory))
-            FINISH(STATE_ERROR, after->version, L"Update installed. Windows could not restart the app with standard permissions. Open it manually.");
+        if (!proc_restart(restart_token, after->executable, (const wchar_t *const *)(running + 1), running_count - 1,
+                directory, detail, COUNTOF(detail)))
+        {
+            wchar_t message[MSGN];
+            if (detail[0])
+                str_fmt(message, COUNTOF(message),
+                    L"Update installed. Windows could not restart the app with standard permissions (%s). Open it manually.", detail);
+            else
+                str_copy(message, COUNTOF(message),
+                    L"Update installed. Windows could not restart the app with standard permissions. Open it manually.");
+            FINISH(STATE_ERROR, after->version, message);
+        }
     }
     if (running)
     {
-        Sleep(3000);
-        if (!is_expected_process_running(process_name, after->executable))
+        /* Give the restarted app a few seconds to appear (for example via the task fallback) and stay running. */
+        bool appeared = false;
+        for (int attempt = 0; attempt < 10 && !appeared; attempt++)
+        {
+            appeared = is_expected_process_running(process_name, after->executable);
+            if (!appeared) Sleep(500);
+        }
+        if (appeared) Sleep(3000);
+        if (!appeared || !is_expected_process_running(process_name, after->executable))
             FINISH(STATE_ERROR, after->version, L"The new version installed, but the previously running application did not stay running.");
     }
     FINISH(STATE_UPDATED, after->version, L"The new installed version was verified. Previously running applications or services were restored.");
