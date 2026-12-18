@@ -415,7 +415,7 @@ pub(crate) unsafe fn ui_edit(parent: *mut void, id: i32, password: bool, placeho
         FONT_BODY,
         control_data(TAG_EDIT, FONT_BODY, 0, SURFACE_CARD),
     );
-    SendMessageW(edit, EM_SETLIMITTEXT, URLN - 1, 0);
+    SendMessageW(edit, EM_SETLIMITTEXT, if password { KEYN } else { URLN } - 1, 0);
     if !placeholder.is_null() {
         SendMessageW(edit, EM_SETCUEBANNER, TRUE as usize, placeholder as isize);
     }

@@ -186,6 +186,10 @@ unsafe fn startup_task_xml(xml: *mut StrBuf, error: *mut u16, error_cap: usize) 
     }
     app_exe_path(program.as_mut_ptr(), PATHN);
     app_exe_directory(directory.as_mut_ptr(), PATHN);
+    if program[0] == 0 || directory[0] == 0 {
+        write_message(error, error_cap, "Windows could not determine the full updater path.");
+        return false;
+    }
     sb_append_str(xml, "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Start Media Center Updater in the notification area at sign-in.</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled>");
     element(xml, w!("UserId"), sid.as_ptr());
     sb_append_str(xml, "</LogonTrigger></Triggers><Principals><Principal id=\"Author\">");
@@ -225,7 +229,7 @@ pub(crate) unsafe fn startup_set(enabled: bool, error: *mut u16, error_cap: usiz
             let content: *mut u16 = xalloc::<u16>(bytes);
             *content = 0xFEFF;
             copy_bytes(content.add(1), xml.p, xml.len * size_of::<u16>());
-            written = ((GetTempPathW(MAX_PATH, folder.as_mut_ptr()) != 0)
+            written = ((1..MAX_PATH).contains(&GetTempPathW(MAX_PATH, folder.as_mut_ptr()))
                 && (GetTempFileNameW(folder.as_ptr(), w!("mcu"), 0, temporary.as_mut_ptr()) != 0))
                 && file_write_all(temporary.as_ptr(), content.cast::<void>(), bytes);
             release(content);
@@ -279,6 +283,10 @@ pub(crate) unsafe fn restart_elevated(in_tray: bool, error: *mut u16, error_cap:
         SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, ..zeroed() };
     app_exe_path(program.as_mut_ptr(), PATHN);
     app_exe_directory(directory.as_mut_ptr(), PATHN);
+    if program[0] == 0 || directory[0] == 0 {
+        write_message(error, error_cap, "Windows could not determine the full updater path.");
+        return false;
+    }
     info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     info.lpVerb = w!("runas");
     info.lpFile = program.as_ptr();

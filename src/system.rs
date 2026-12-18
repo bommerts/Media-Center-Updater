@@ -1,13 +1,14 @@
 //! Windows processes, services, registry, hashes and signature verification.
 use crate::*;
 
+// A failed snapshot is distinct from a complete list with no matching processes.
 #[cfg_attr(feature = "harness", no_mangle)]
 pub(crate) unsafe extern "system" fn proc_find(name: *const u16, ids: *mut u32, max_ids: i32) -> i32 {
     let mut found: i32 = 0;
     let name_len: usize = wide_len(name);
     let snapshot: *mut void = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if snapshot == INVALID_HANDLE_VALUE {
-        return 0;
+        return -1;
     }
     let mut entry: PROCESSENTRY32W = zeroed();
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -44,6 +45,9 @@ pub(crate) unsafe extern "system" fn proc_find(name: *const u16, ids: *mut u32, 
             found += 1;
             more = Process32NextW(snapshot, &raw mut entry);
         }
+    }
+    if GetLastError() != ERROR_NO_MORE_FILES {
+        found = -1;
     }
     CloseHandle(snapshot);
     found
@@ -623,7 +627,7 @@ unsafe fn restart_via_task(
     *content = 0xFEFF;
     copy_bytes(content.add(1), xml.p, xml.len * size_of::<u16>());
     sb_free(&raw mut xml);
-    let written: bool = ((GetTempPathW(MAX_PATH, folder.as_mut_ptr()) != 0)
+    let written: bool = ((1..MAX_PATH).contains(&GetTempPathW(MAX_PATH, folder.as_mut_ptr()))
         && (GetTempFileNameW(folder.as_ptr(), w!("mcu"), 0, temporary.as_mut_ptr()) != 0))
         && file_write_all(temporary.as_ptr(), content.cast::<void>(), bytes);
     release(content);
@@ -911,14 +915,18 @@ unsafe fn open_service(name: *const u16, access: u32, manager: *mut *mut void) -
     service
 }
 
-pub(crate) unsafe fn service_state(name: *const u16) -> u32 {
+pub(crate) unsafe fn service_state(name: *const u16) -> Result<u32, u32> {
     let mut manager: *mut void = null_mut();
     let service: *mut void = open_service(name, SERVICE_QUERY_STATUS, &raw mut manager);
     if service.is_null() {
-        return 0;
+        return Err(GetLastError());
     }
     let mut status: SERVICE_STATUS = zeroed();
-    let state: u32 = if QueryServiceStatus(service, &raw mut status) != 0 { status.dwCurrentState } else { 0 };
+    let state = if QueryServiceStatus(service, &raw mut status) != 0 {
+        Ok(status.dwCurrentState)
+    } else {
+        Err(GetLastError())
+    };
     CloseServiceHandle(service);
     CloseServiceHandle(manager);
     state
@@ -993,7 +1001,7 @@ pub(crate) unsafe fn service_start(name: *const u16) -> u32 {
 }
 
 pub(crate) unsafe extern "system" fn service_ensure_running(name: *const u16) -> bool {
-    let state: u32 = service_state(name);
+    let Ok(state) = service_state(name) else { return false };
     if state == SERVICE_RUNNING {
         return true;
     }

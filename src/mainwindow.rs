@@ -188,7 +188,6 @@ struct WindowState {
     tab: i32,
     has_app_update: bool,
     app_update_busy: bool,
-    app_update_checked: bool,
     install_in_tray: bool,
     install_automatic: bool,
     install_canceled: bool,
@@ -498,27 +497,30 @@ struct RowUpdate {
     message: [u16; MSGN],
 }
 
-unsafe fn apply_result(result: *const RowUpdate) {
-    let row: *mut ProgramRow = &raw mut W.rows[(*result).id as usize];
-    (*row).state = (*result).state;
-    if !str_blank((&raw const (*result).installed_version).cast::<u16>()) {
-        str_copy(
-            (&raw mut (*row).installed).cast::<u16>(),
-            VERN,
-            (&raw const (*result).installed_version).cast::<u16>(),
-        );
-    } else if (*result).state == STATE_NOT_INSTALLED {
-        str_copy((&raw mut (*row).installed).cast::<u16>(), VERN, w!("Not detected"));
+unsafe fn update_versions(row: &mut ProgramRow, result: &RowUpdate) {
+    // Keep the last values while checking, then show only what this check established.
+    if result.state == STATE_CHECKING {
+        return;
     }
+    row.installed = if !str_blank(result.installed_version.as_ptr()) {
+        result.installed_version
+    } else if result.state == STATE_NOT_INSTALLED {
+        wide_array(w!("Not detected"))
+    } else {
+        wide_array(w!("Unknown"))
+    };
+    row.available = if str_blank(result.available_version.as_ptr()) {
+        wide_array(w!("Unknown"))
+    } else {
+        result.available_version
+    };
+}
 
-    if !str_blank((&raw const (*result).available_version).cast::<u16>()) {
-        str_copy(
-            (&raw mut (*row).available).cast::<u16>(),
-            VERN,
-            (&raw const (*result).available_version).cast::<u16>(),
-        );
-    }
-    str_copy((&raw mut (*row).message).cast::<u16>(), MSGN, (&raw const (*result).message).cast::<u16>());
+unsafe fn apply_result(result: *const RowUpdate) {
+    let row = &raw mut W.rows[(*result).id as usize];
+    (*row).state = (*result).state;
+    update_versions(&mut *row, &*result);
+    (*row).message = (*result).message;
     refresh_row(row);
 }
 
@@ -2329,13 +2331,19 @@ unsafe fn pulsarr_key_finished(job: *mut PulsarrKeyJob) {
     set_busy(busy());
 }
 
-// When the next automatic check for a new version is due. The first one after the app starts is due at once.
-unsafe fn next_app_update_check() -> i64 {
-    let settings: *const AppSettings = W.settings;
-    if !W.app_update_checked || !(*settings).last_app_update_check.has {
+// A startup check or retry takes precedence over the previous successful check.
+unsafe fn next_check_time(settings: &AppSettings, attempt: i64) -> i64 {
+    if attempt != 0 {
+        return attempt;
+    }
+    if !settings.last_app_update_check.has {
         return 0;
     }
-    coordinator_compute_next_run(&raw const (*settings).app_update_timing, (*settings).last_app_update_check).ticks
+    coordinator_compute_next_run(&settings.app_update_timing, settings.last_app_update_check).ticks
+}
+
+unsafe fn next_app_update_check() -> i64 {
+    next_check_time(&*W.settings, W.next_app_update_attempt)
 }
 
 unsafe fn refresh_app_update_controls() {
@@ -2441,9 +2449,9 @@ unsafe fn update_check_finished(job: *mut UpdateCheckJob) {
     let mut text: [u16; MSGN + 160] = [0; MSGN + 160];
     let mut when: [u16; 80] = [0; 80];
     let mut error: [u16; MSGN] = [0; MSGN];
-    W.app_update_checked = true;
     W.app_update_busy = false;
     if (*job).result == SELF_UPDATE_FAILED {
+        W.has_app_update = false;
         W.next_app_update_attempt = time_now() + TICKS_PER_HOUR;
         wide_format(
             text.as_mut_ptr(),
@@ -2456,6 +2464,7 @@ unsafe fn update_check_finished(job: *mut UpdateCheckJob) {
         );
         set_text(W.app_update_status, text.as_ptr());
     } else {
+        W.next_app_update_attempt = 0;
         (*W.settings).last_app_update_check = dto_now();
         store_save(W.store, W.settings, error.as_mut_ptr(), MSGN);
         let found: bool = (*job).result == SELF_UPDATE_FOUND;
@@ -2777,7 +2786,9 @@ unsafe fn update_download_finished(job: *mut UpdateDownloadJob) {
         &[Text(w!("Installing version ")), Text((&raw const W.app_update.version).cast::<u16>())],
     );
     show_summary(text.as_ptr(), w!("Media Center Updater will close in a moment. A setup window shows the progress, and the app reopens when it is done."), NOTICE_INFO);
-    SetTimer(W.window, TIMER_INSTALL as usize, 2000, None);
+    if SetTimer(W.window, TIMER_INSTALL as usize, 2000, None) == 0 {
+        app_update_failed(w!("Windows could not schedule setup. Try again."), W.install_automatic);
+    }
 }
 
 unsafe fn show_window() {
@@ -3201,7 +3212,9 @@ unsafe extern "system" fn window_proc(window: *mut void, message: u32, wparam: u
     if ((message == W.taskbar_created) && (W.taskbar_created != 0)) && !W.tray.icon.is_null() {
         // Explorer restarted, so the notification area icon has to be added again.
         W.tray.added = false;
-        tray_add(&raw mut W.tray, window, W.tray.icon, WM_APP_TRAY);
+        if !add_tray_icon() && W.hidden_to_tray {
+            show_window();
+        }
         return 0;
     }
     match message {
@@ -3881,14 +3894,7 @@ pub(crate) unsafe fn main_window_create(
     );
     W.initializing = false;
     layout_all();
-    let tray: bool = tray_add(&raw mut W.tray, W.window, W.icon_small, WM_APP_TRAY);
-    if !tray {
-        show_summary(
-            w!("Notification area unavailable"),
-            w!("The notification area icon could not be added, so closing the window exits the app."),
-            NOTICE_WARNING,
-        );
-    }
+    let tray = add_tray_icon();
     if (tray && (*settings).minimize_to_tray) && ((*settings).start_minimized || start_in_tray) {
         W.hidden_to_tray = true;
     } else {
@@ -3902,8 +3908,29 @@ pub(crate) unsafe fn main_window_create(
         );
         UpdateWindow(W.window);
     }
-    SetTimer(W.window, TIMER_SCHEDULE as usize, 30000, None);
+    if SetTimer(W.window, TIMER_SCHEDULE as usize, 30000, None) == 0 {
+        if W.hidden_to_tray {
+            show_window();
+        }
+        show_summary(
+            w!("Scheduled checks unavailable"),
+            w!("Windows could not start the timer. Restart the updater to resume automatic checks."),
+            NOTICE_ERROR,
+        );
+    }
     true
+}
+
+unsafe fn add_tray_icon() -> bool {
+    let added = tray_add(&raw mut W.tray, W.window, W.icon_small, WM_APP_TRAY);
+    if !added {
+        show_summary(
+            w!("Notification area unavailable"),
+            w!("The notification area icon could not be added, so closing the window exits the app."),
+            NOTICE_WARNING,
+        );
+    }
+    added
 }
 
 pub(crate) unsafe fn main_window_show() {
@@ -3938,4 +3965,45 @@ pub(crate) unsafe fn main_window_handle_message(message: *mut MSG) -> bool {
 
 pub(crate) unsafe fn main_window_shutdown() {
     ui_shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_precedes_the_regular_check_until_success() {
+        unsafe {
+            let mut settings: AppSettings = zeroed();
+            settings_defaults(&raw mut settings);
+            settings.last_app_update_check = dto_now();
+            let last = settings.last_app_update_check.ticks;
+            let retry = last + TICKS_PER_HOUR;
+            assert_eq!(next_check_time(&settings, retry), retry);
+            assert_eq!(next_check_time(&settings, 0), last + TICKS_PER_DAY);
+        }
+    }
+
+    #[test]
+    fn final_result_replaces_old_versions() {
+        unsafe {
+            let mut row: ProgramRow = zeroed();
+            let mut update: RowUpdate = zeroed();
+            row.installed = wide_array(w!("1.0"));
+            row.available = wide_array(w!("2.0"));
+            update.state = STATE_CHECKING;
+            update_versions(&mut row, &update);
+            assert_eq!(row.available, wide_array(w!("2.0")));
+            update.state = STATE_NOT_INSTALLED;
+            update_versions(&mut row, &update);
+            assert_eq!(row.installed, wide_array(w!("Not detected")));
+            assert_eq!(row.available, wide_array(w!("Unknown")));
+            update.state = STATE_ERROR;
+            update_versions(&mut row, &update);
+            assert_eq!(row.installed, wide_array(w!("Unknown")));
+            update.installed_version = wide_array(w!("1.1"));
+            update_versions(&mut row, &update);
+            assert_eq!(row.installed, wide_array(w!("1.1")));
+        }
+    }
 }

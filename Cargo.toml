@@ -1,6 +1,6 @@
 [package]
 name = "media-center-updater"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2021"
 publish = false
 # Tests/rust.rs is a unit-test module. Windows also sees it as tests/rust.rs.

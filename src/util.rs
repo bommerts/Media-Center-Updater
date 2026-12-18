@@ -292,15 +292,15 @@ pub(crate) struct InputFile(*mut void);
 
 impl InputFile {
     pub(crate) unsafe fn open(path: *const u16) -> Result<Self, i32> {
-        let file = CreateFileW(
-            path,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        );
+        Self::open_shared(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    pub(crate) unsafe fn lock_installer(path: *const u16) -> Result<Self, i32> {
+        Self::open_shared(path, FILE_SHARE_READ)
+    }
+
+    unsafe fn open_shared(path: *const u16, share: u32) -> Result<Self, i32> {
+        let file = CreateFileW(path, GENERIC_READ, share, null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null_mut());
         if file != INVALID_HANDLE_VALUE {
             return Ok(Self(file));
         }
@@ -476,12 +476,15 @@ pub(crate) unsafe extern "system" fn dir_exists(path: *const u16) -> bool {
 
 #[cfg_attr(feature = "harness", no_mangle)]
 pub(crate) unsafe extern "system" fn dir_create(path: *const u16) -> bool {
+    if *path == 0 {
+        return false;
+    }
     if dir_exists(path) {
         return true;
     }
     let result: i32 = SHCreateDirectoryExW(null_mut(), path, null());
-    ((result as u32 == ERROR_SUCCESS) || (result as u32 == ERROR_ALREADY_EXISTS))
-        || (result as u32 == ERROR_FILE_EXISTS)
+    result as u32 == ERROR_SUCCESS
+        || (matches!(result as u32, ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) && dir_exists(path))
 }
 
 // The only protected files are the newest installer logs. Keep that
@@ -495,8 +498,7 @@ pub(crate) unsafe fn files_prune(folder: *const u16, pattern: *const u16, keep: 
 
     let mut path = [0; PATHN];
     path_join(path.as_mut_ptr(), PATHN, folder, pattern);
-    // A full buffer may have truncated the search pattern.
-    if terminated(&path).len() == PATHN - 1 {
+    if path[0] == 0 {
         return 0;
     }
     let prefix = path_filename(path.as_ptr()).offset_from_unsigned(path.as_ptr());
@@ -546,17 +548,30 @@ pub(crate) unsafe fn files_prune(folder: *const u16, pattern: *const u16, keep: 
 #[cfg_attr(feature = "harness", no_mangle)]
 #[inline(never)]
 pub(crate) unsafe extern "system" fn path_join(dst: *mut u16, cap: usize, a: *const u16, mut b: *const u16) {
-    let mut joined: [u16; PATHN] = [0; PATHN];
-    str_copy(joined.as_mut_ptr(), PATHN, a);
-    let length: usize = wide_len(joined.as_ptr());
-    if ((length != 0) && (joined[length - 1] != b'\\' as u16)) && (joined[length - 1] != b'/' as u16) {
-        str_cat(joined.as_mut_ptr(), PATHN, w!("\\"));
+    let cap = cap.min(PATHN);
+    if cap == 0 {
+        return;
     }
     while (*b == b'\\' as u16) || (*b == b'/' as u16) {
         b = b.add(1);
     }
-    str_cat(joined.as_mut_ptr(), PATHN, b);
-    str_copy(dst, cap, joined.as_ptr());
+    // Never let a failed parent lookup or a truncated name select another file.
+    let length = wide_len_bounded(a, cap);
+    let separator = length != 0 && *a.add(length - 1) != b'/' as u16 && *a.add(length - 1) != b'\\' as u16;
+    let prefix = length + usize::from(separator);
+    let name = wide_len_bounded(b, cap);
+    if length == 0 || prefix + name >= cap {
+        *dst = 0;
+        return;
+    }
+    // Either input may share the output buffer.
+    let mut joined = [0; PATHN];
+    core::ptr::copy_nonoverlapping(a, joined.as_mut_ptr(), length);
+    if separator {
+        joined[length] = b'\\' as u16;
+    }
+    core::ptr::copy_nonoverlapping(b, joined.as_mut_ptr().add(prefix), name);
+    core::ptr::copy_nonoverlapping(joined.as_ptr(), dst, prefix + name + 1);
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]
@@ -685,7 +700,10 @@ pub(crate) unsafe extern "system" fn app_data_directory(dst: *mut u16, cap: usiz
 #[cfg_attr(feature = "harness", no_mangle)]
 pub(crate) unsafe extern "system" fn app_exe_path(dst: *mut u16, cap: usize) {
     let mut path: [u16; PATHN] = [0; PATHN];
-    GetModuleFileNameW(null_mut(), path.as_mut_ptr(), PATHN as u32);
+    let length = GetModuleFileNameW(null_mut(), path.as_mut_ptr(), PATHN as u32) as usize;
+    if length == 0 || length >= PATHN.min(cap) {
+        path[0] = 0;
+    }
     str_copy(dst, cap, path.as_ptr());
 }
 

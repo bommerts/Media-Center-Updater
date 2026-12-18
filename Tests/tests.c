@@ -189,6 +189,7 @@ typedef struct FakeHttp
     wchar_t last_url[URLN];
     wchar_t paths[16][256];
     int path_count, authenticated, posts;
+    ULONGLONG last_deadline;
     const wchar_t *installed_version, *available_version;
     bool installable, docker;
     const char *commands;
@@ -197,6 +198,7 @@ typedef struct FakeHttp
 static HttpStatus fake_send(void *context, const HttpRequest *request, HttpResponse *response)
 {
     FakeHttp *http = context;
+    http->last_deadline = request->deadline;
     Url *url = xalloc(sizeof(Url));
     char body[512];
     memset(response, 0, sizeof(*response));
@@ -900,6 +902,14 @@ static void test_settings(void)
 
     make_store(&upgrade, L"upgrade");
     sub_path(path, COUNTOF(path), upgrade.data_directory, L"settings.json");
+    write_text(path, "{\"SettingsVersion\":2,\"ScheduleEnabled\":true}");
+    store_load(&upgrade, loaded);
+    check(upgrade.load_warning[0] && !loaded->schedule_enabled && !store_save(&upgrade, loaded, error, COUNTOF(error)),
+        L"An unsupported settings version stays untouched until reviewed");
+    write_text(path, "{\"ScheduleEnabled\":true,\"Programs\":[{\"AutoInstall\":false}]}");
+    store_load(&upgrade, loaded);
+    check(upgrade.load_warning[0] && !loaded->schedule_enabled && settings_program(loaded, APP_PLEX)->auto_install,
+        L"A missing program ID cannot change Plex settings or resume a schedule");
     write_text(path, old_settings);
     store_load(&upgrade, loaded);
     check(!upgrade.load_warning[0] && !wcscmp(settings_program(loaded, APP_SONARR)->api_key, L"test-key-not-real-legacy") &&
@@ -1495,6 +1505,16 @@ static void test_usage(void)
     http->body = "[{\"name\":\"MoviesSearch\",\"commandName\":\"Movies Search\",\"status\":\"started\"}]";
     provider.check_usage(provider.context, program, deadline, &usage);
     check(usage.state == USAGE_IN_USE && wcsstr(usage.message, L"Movies Search"), L"A running Radarr search counts as in use");
+    check(http->last_deadline == deadline, L"Activity requests use the caller's deadline");
+    http->body = "[]";
+    check(provider.check_usage(provider.context, program, GetTickCount64(), &usage) == CALL_TIMED_OUT,
+        L"An expired activity check cannot approve installation");
+    http->body = "[{\"name\":\"Backup\",\"status\":\"started\"}]";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_UPDATE_AVAILABLE,
+        L"An active Radarr backup blocks installation");
+    http->body = "[{\"name\":\"MoviesSearch\",\"status\":\" \"}]";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"A blank task status cannot indicate an idle application");
     http->body = "{\"queue\":{\"paused\":false,\"noofslots_total\":3}}";
     program_defaults(program, APP_SABNZBD);
     provider.check_usage(provider.context, program, deadline, &usage);
@@ -1536,6 +1556,13 @@ static void test_usage(void)
     http->body = "{\"queue\":{},\"history\":{}}";
     check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
         L"Incomplete SABnzbd counters do not indicate an empty queue");
+    http->body = "{\"queue\":{\"noofslots_total\":\"unknown\",\"noofslots\":0},\"history\":{\"slots\":[]}}";
+    check(!providers_install_ready(&providers, program, result) && result->state == STATE_ERROR,
+        L"A malformed SABnzbd total cannot fall back to a zero page count");
+    http->body = "{\"queue\":{\"noofslots_total\":0,\"noofslots\":2},\"history\":{\"slots\":[]}}";
+    check(!providers_install_ready(&providers, program, result), L"Contradictory queue counts cannot approve an update");
+    http->body = "{\"queue\":{\"noofslots\":0},\"history\":{\"slots\":[]}}";
+    check(providers_install_ready(&providers, program, result), L"An older SABnzbd queue without a total is supported");
 
     memset(http, 0, sizeof(*http));
     http->feed = true;
@@ -1551,6 +1578,7 @@ static void test_usage(void)
         wcscmp(http->paths[0], L"/radarr/api/v3/system/status") == 0 && wcscmp(http->paths[1], L"/radarr/api/v3/update") == 0,
         L"Arr checks preserve URL base paths and recognize a newer release");
     check(http->authenticated == 2 && http->posts == 0, L"Read-only provider checks authenticate without posting an update command");
+    check(http->last_deadline == deadline, L"Version requests preserve the caller's deadline");
     UpdateResult before = *result;
     str_copy(program->api_key, KEYN, L"test-token\r\nAnother: value");
     provider.check(provider.context, program, deadline, result);

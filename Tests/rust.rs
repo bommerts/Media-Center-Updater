@@ -360,6 +360,50 @@ impl Drop for PruneDir {
 }
 
 #[test]
+fn incomplete_file_paths_are_never_used() {
+    unsafe {
+        let mut path = [1u16; 10];
+        path_join(path.as_mut_ptr(), path.len(), w!(""), w!("file"));
+        assert_eq!(path[0], 0);
+        path_join(path.as_mut_ptr(), path.len(), w!("root"), w!("file"));
+        assert_eq!(path, wide_array(w!("root\\file")));
+        path_join(path.as_mut_ptr(), path.len(), path.as_ptr(), w!("x"));
+        assert_eq!(path[0], 0);
+        path_join(path.as_mut_ptr(), path.len(), path.as_ptr(), w!("file"));
+        assert_eq!(path[0], 0);
+        path_join(path.as_mut_ptr(), path.len(), w!("root"), w!("file2"));
+        assert_eq!(path[0], 0);
+    }
+}
+
+#[test]
+fn installer_cannot_change_during_verification() {
+    use std::{fs, os::windows::ffi::OsStrExt};
+    let dir = PruneDir::new("installer-lock");
+    let path = dir.0.join("installer.bin");
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    fs::write(&path, b"original").unwrap();
+    assert!(!unsafe { dir_create(name.as_ptr()) });
+    let guard = unsafe { InputFile::lock_installer(name.as_ptr()) }.unwrap();
+    assert!(fs::write(&path, b"changed").is_err());
+    assert!(fs::remove_file(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    drop(guard);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn process_snapshot_includes_this_test() {
+    let exe = std::env::current_exe().unwrap();
+    let name = wide(exe.file_stem().unwrap().to_str().unwrap());
+    let mut ids = [0; 64];
+    unsafe {
+        assert!(proc_find(name.as_ptr(), ids.as_mut_ptr(), ids.len() as i32) > 0);
+        assert!(ids.contains(&GetCurrentProcessId()));
+    }
+}
+
+#[test]
 fn pruning_skips_paths_that_would_truncate_a_filename() {
     use std::{fs, os::windows::ffi::OsStrExt, time::Duration};
     let dir = PruneDir::new("long-path");

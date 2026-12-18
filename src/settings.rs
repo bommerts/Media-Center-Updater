@@ -5,7 +5,9 @@ use crate::*;
 pub(crate) unsafe extern "system" fn store_init(store: *mut SettingsStore, data_directory: *const u16) {
     set_bytes(store, 0, size_of::<SettingsStore>());
     if !data_directory.is_null() {
-        str_copy((&raw mut (*store).data_directory).cast::<u16>(), PATHN, data_directory);
+        if wide_len_bounded(data_directory, PATHN) < PATHN {
+            str_copy((*store).data_directory.as_mut_ptr(), PATHN, data_directory);
+        }
     } else {
         app_data_directory((&raw mut (*store).data_directory).cast::<u16>(), PATHN);
     }
@@ -197,6 +199,9 @@ unsafe fn parse_settings(root: *const JsonValue, settings: *mut AppSettings, key
     let schedule: *mut ScheduleTiming = &raw mut (*settings).schedule;
     let app_timing: *mut ScheduleTiming = &raw mut (*settings).app_update_timing;
     read_int(root, w!("SettingsVersion"), &raw mut (*settings).settings_version, &raw mut bad);
+    if !(0..=SETTINGS_VERSION).contains(&(*settings).settings_version) {
+        return false;
+    }
     read_string(root, w!("Theme"), (&raw mut (*settings).theme).cast::<u16>(), 16, &raw mut bad);
     read_bool(root, w!("MinimizeToTray"), &raw mut (*settings).minimize_to_tray, &raw mut bad);
     read_bool(root, w!("StartMinimized"), &raw mut (*settings).start_minimized, &raw mut bad);
@@ -244,7 +249,9 @@ unsafe fn parse_settings(root: *const JsonValue, settings: *mut AppSettings, key
                     return false;
                 }
                 let mut id: i32 = 0;
-                read_int(item, w!("Id"), &raw mut id, &raw mut bad);
+                if !json_int(json_get(item, w!("Id")), &raw mut id) {
+                    return false;
+                }
                 if !(0..APP_COUNT).contains(&id) || !settings_program(settings, id).is_null() {
                     item = (*item).next;
                     continue;
@@ -324,6 +331,14 @@ pub(crate) unsafe extern "system" fn store_load(store: *mut SettingsStore, setti
     (*store).saved_size = 0;
     settings_defaults(settings);
     path_join(path.as_mut_ptr(), PATHN, (&raw const (*store).data_directory).cast::<u16>(), w!("settings.json"));
+    if path[0] == 0 {
+        write_message(
+            (*store).load_warning.as_mut_ptr(),
+            256,
+            "The settings path is missing or too long. Scheduled updates are paused.",
+        );
+        return;
+    }
     let read: i32 = file_read_all(path.as_ptr(), SETTINGS_LIMIT, &raw mut data, &raw mut length);
     if read == FR_MISSING {
         return;
@@ -585,7 +600,7 @@ unsafe fn save(
             (&raw const (*store).data_directory).cast::<u16>(),
             w!("settings.json"),
         );
-        wide_format(temporary.as_mut_ptr(), PATHN, &[Text(path.as_ptr()), Text(w!(".tmp"))]);
+        path_join(temporary.as_mut_ptr(), PATHN, (*store).data_directory.as_ptr(), w!("settings.json.tmp"));
         EnterCriticalSection(&raw mut (*store).lock);
         let wrote: bool = file_write_all(temporary.as_ptr(), utf8.cast::<void>(), length);
         if wrote && recovery {
@@ -596,7 +611,8 @@ unsafe fn save(
                 (&raw const (*store).data_directory).cast::<u16>(),
                 w!("settings.previous.json"),
             );
-            ok = ReplaceFileW(path.as_ptr(), temporary.as_ptr(), backup.as_ptr(), 0, null(), null()) != FALSE;
+            ok = backup[0] != 0
+                && ReplaceFileW(path.as_ptr(), temporary.as_ptr(), backup.as_ptr(), 0, null(), null()) != FALSE;
             if ok {
                 (*store).load_warning[0] = 0;
             }

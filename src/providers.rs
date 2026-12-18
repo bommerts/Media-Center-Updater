@@ -130,7 +130,15 @@ unsafe fn send_request(
     response: *mut HttpResponse,
     err: *mut Err,
 ) -> bool {
-    http_check((*providers).send.unwrap_or(http_send)((*providers).send_context, request, response), err)
+    if GetTickCount64() >= (*request).deadline {
+        return http_check(HTTP_E_TIMEOUT, err);
+    }
+    let status = (*providers).send.unwrap_or(http_send)((*providers).send_context, request, response);
+    if status == HTTP_OK && GetTickCount64() >= (*request).deadline {
+        http_response_free(response);
+        return http_check(HTTP_E_TIMEOUT, err);
+    }
+    http_check(status, err)
 }
 
 #[inline(never)]
@@ -174,6 +182,7 @@ unsafe fn header_line(dst: &mut [u16], name: &[u8], value: &[u16], err: *mut Err
 #[inline(never)]
 unsafe fn get_json(
     providers: *mut Providers,
+    deadline: u64,
     url: *const u16,
     headers: *const u16,
     doc: *mut *mut JsonDoc,
@@ -184,6 +193,7 @@ unsafe fn get_json(
     *doc = null_mut();
     request.url = url;
     request.timeout_ms = 30000;
+    request.deadline = deadline;
     request.headers = headers;
     if !send_request(providers, &raw mut request, response.as_mut_ptr(), err) {
         return false;
@@ -307,6 +317,7 @@ unsafe fn endpoint(address: &mut [u16; URLN], prefix: usize, relative: *const u1
 #[inline(never)]
 unsafe fn check_arr(
     providers: *mut Providers,
+    deadline: u64,
     settings: *const ProgramSettings,
     out: *mut UpdateResult,
     err: *mut Err,
@@ -322,12 +333,12 @@ unsafe fn check_arr(
     };
     'work: {
         if headers.0[0] == 0 {
-            result_message(out, (*settings).id, STATE_NEEDS_SETUP, w!(""), w!(""), "This application's API key was not found automatically. In Settings, choose Retrieve API keys, or copy its key from the application's Settings > General > Security page.");
+            result_message(out, (*settings).id, STATE_NEEDS_SETUP, w!(""), w!(""), "This application's API key was not found automatically. In Settings, choose Find API keys again, or copy its key from the application's Settings > General > Security page.");
             ok = true;
             break 'work;
         }
         if !endpoint(&mut address, prefix, w!("api/v3/system/status"), err)
-            || !get_json(providers, address.as_ptr(), headers.0.as_ptr(), &raw mut status, err)
+            || !get_json(providers, deadline, address.as_ptr(), headers.0.as_ptr(), &raw mut status, err)
         {
             break 'work;
         }
@@ -345,7 +356,7 @@ unsafe fn check_arr(
             break 'work;
         }
         if !endpoint(&mut address, prefix, w!("api/v3/update"), err)
-            || !get_json(providers, address.as_ptr(), headers.0.as_ptr(), &raw mut updates, err)
+            || !get_json(providers, deadline, address.as_ptr(), headers.0.as_ptr(), &raw mut updates, err)
         {
             break 'work;
         }
@@ -441,6 +452,7 @@ unsafe fn install_arr(
         request.body = BODY.as_ptr();
         request.body_length = size_of::<[u8; 55]>() - 1;
         request.timeout_ms = 30000;
+        request.deadline = deadline;
         if !send_request(providers, &raw mut request, &raw mut response, err)
             || !require_success(response.status, err)
         {
@@ -455,7 +467,7 @@ unsafe fn install_arr(
         }
         // A successful POST only accepts work. The server restart and running version prove completion.
         *out = *update;
-        let poll_deadline: u64 = GetTickCount64() + ((5 * 60) * 1000) as u64;
+        let poll_deadline = deadline.min(GetTickCount64() + 5 * 60_000);
         while GetTickCount64() < poll_deadline {
             if (GetTickCount64() + 5000) >= deadline {
                 report_error(err, ERR_TIMEOUT, "The update took too long.");
@@ -469,7 +481,14 @@ unsafe fn install_arr(
             let mut failed: bool = false;
             // While the application restarts, requests fail. Those failures are expected and skipped.
             if (endpoint(&mut address, prefix, w!("api/v3/system/status"), &raw mut ignored)
-                && get_json(providers, address.as_ptr(), headers.0.as_ptr(), &raw mut status, &raw mut ignored))
+                && get_json(
+                    providers,
+                    poll_deadline,
+                    address.as_ptr(),
+                    headers.0.as_ptr(),
+                    &raw mut status,
+                    &raw mut ignored,
+                ))
                 && compare_versions(
                     json_text((*status).root, w!("version")),
                     (&raw const (*update).available_version).cast::<u16>(),
@@ -495,7 +514,14 @@ unsafe fn install_arr(
                 }
                 wide_format(relative.as_mut_ptr(), 64, &[Text(w!("api/v3/command/")), Number(command_id)]);
                 if endpoint(&mut address, prefix, relative.as_ptr(), &raw mut ignored)
-                    && get_json(providers, address.as_ptr(), headers.0.as_ptr(), &raw mut running, &raw mut ignored)
+                    && get_json(
+                        providers,
+                        poll_deadline,
+                        address.as_ptr(),
+                        headers.0.as_ptr(),
+                        &raw mut running,
+                        &raw mut ignored,
+                    )
                 {
                     failed = str_ieq(json_text((*running).root, w!("status")), w!("failed"));
                 }
@@ -619,13 +645,15 @@ unsafe fn read_installation_entry(
     if (directory[0] == 0) && (id == APP_PLEX) {
         let mut program_files: [u16; PATHN] = [0; PATHN];
         let mut plex: [u16; PATHN] = [0; PATHN];
-        GetEnvironmentVariableW(
+        let length = GetEnvironmentVariableW(
             if view == KEY_WOW64_64KEY { w!("ProgramW6432") } else { w!("ProgramFiles(x86)") },
             program_files.as_mut_ptr(),
             PATHN as u32,
         );
-        path_join(plex.as_mut_ptr(), PATHN, program_files.as_ptr(), w!("Plex"));
-        path_join(directory.as_mut_ptr(), PATHN, plex.as_ptr(), w!("Plex Media Server"));
+        if (1..PATHN as u32).contains(&length) {
+            path_join(plex.as_mut_ptr(), PATHN, program_files.as_ptr(), w!("Plex"));
+            path_join(directory.as_mut_ptr(), PATHN, plex.as_ptr(), w!("Plex Media Server"));
+        }
     }
     if !path_is_absolute(directory.as_ptr()) {
         report_error(
@@ -748,7 +776,13 @@ unsafe fn validate_download_url(id: i32, text: *const u16, err: *mut Err) -> boo
     }
 }
 
-unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateResult, err: *mut Err) -> bool {
+unsafe fn check_installer(
+    providers: *mut Providers,
+    deadline: u64,
+    id: i32,
+    out: *mut UpdateResult,
+    err: *mut Err,
+) -> bool {
     let install: *mut Installation = xalloc::<Installation>(size_of::<Installation>());
     let pending: *mut Pending = xalloc::<Pending>(size_of::<Pending>());
     let mut feed: *mut JsonDoc = null_mut();
@@ -782,7 +816,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             if !dot.is_null() {
                 *dot = 0;
             }
-            let still_running: bool = proc_find(program.as_ptr(), ids.as_mut_ptr(), 1) > 0;
+            let still_running = proc_find(program.as_ptr(), ids.as_mut_ptr(), 1) != 0;
             let comparable: bool = (!still_running && (found != 0))
                 && version_parse((&raw const (*install).version).cast::<u16>(), &raw mut installed);
             if comparable
@@ -872,7 +906,14 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             }
         }
         if id == APP_PLEX {
-            if !get_json(providers, w!("https://plex.tv/api/downloads/5.json"), null(), &raw mut feed, err) {
+            if !get_json(
+                providers,
+                deadline,
+                w!("https://plex.tv/api/downloads/5.json"),
+                null(),
+                &raw mut feed,
+                err,
+            ) {
                 break 'work;
             }
             let releases: *const JsonValue =
@@ -917,6 +958,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             let mut expected: [u16; 160] = [0; 160];
             if !get_json(
                 providers,
+                deadline,
                 if id == APP_SABNZBD {
                     w!("https://api.github.com/repos/sabnzbd/sabnzbd/releases/latest")
                 } else {
@@ -1152,20 +1194,26 @@ unsafe fn verify_download(id: i32, file: *const u16, expected: *const u16, err: 
     true
 }
 
-unsafe fn is_expected_process_running(name: *const u16, executable: *const u16) -> bool {
+unsafe fn is_expected_process_running(name: *const u16, executable: *const u16) -> Option<bool> {
     let mut ids: [u32; 64] = [0; 64];
     let mut path: [u16; PATHN] = [0; PATHN];
     let count: i32 = proc_find(name, ids.as_mut_ptr(), 64);
+    if !(0..=64).contains(&count) {
+        return None;
+    }
+    let mut found = Some(false);
     {
         let mut i: i32 = 0;
         while (i < count) && (i < 64i32) {
-            if proc_image_path(ids[i as usize], path.as_mut_ptr(), PATHN) && str_ieq(path.as_ptr(), executable) {
-                return true;
+            if !proc_image_path(ids[i as usize], path.as_mut_ptr(), PATHN) {
+                found = None;
+            } else if str_ieq(path.as_ptr(), executable) {
+                return Some(true);
             }
             i += 1;
         }
     }
-    false
+    found
 }
 
 // Finds the one running copy of an app and how it was started, so it can be started the same way afterwards.
@@ -1183,6 +1231,9 @@ unsafe fn get_running_application(
     *arguments = null_mut();
     *count = 0;
     let matches: i32 = proc_find(name, ids.as_mut_ptr(), 2);
+    if matches < 0 {
+        return report_error(err, ERR_PROVIDER, "Windows could not check which copies are running. Try again.");
+    }
     if matches == 0 {
         return true;
     }
@@ -1362,6 +1413,7 @@ unsafe fn install_windows(
     let mut ok: bool = false;
     let mut stopped_service: bool = false;
     let mut installer_running: bool = false;
+    let mut downloaded = false;
     let mut service_name: *const u16 = w!("");
     *out = *update;
     let mut found: i32 = find_installation(id, install, err);
@@ -1386,9 +1438,20 @@ unsafe fn install_windows(
             &[Text(app_key(id)), Text(w!("-")), Text(guid.as_ptr()), Text(w!(".exe"))],
         );
         path_join(file.as_mut_ptr(), PATHN, folder.as_ptr(), name.as_ptr());
-        if !download(providers, id, (&raw const (*update).download_url).cast::<u16>(), file.as_ptr(), err)
-            || !verify_download(id, file.as_ptr(), (&raw const (*update).checksum).cast::<u16>(), err)
-        {
+        if file[0] == 0 {
+            report_error(err, ERR_PROVIDER, "The installer path is too long.");
+            break 'work;
+        }
+        downloaded = download(providers, id, (*update).download_url.as_ptr(), file.as_ptr(), err);
+        if !downloaded {
+            break 'work;
+        }
+        // Keep the same file read-only from verification through installer launch.
+        let Ok(_installer) = InputFile::lock_installer(file.as_ptr()) else {
+            report_error(err, ERR_PROVIDER, "Windows could not open the downloaded installer for verification.");
+            break 'work;
+        };
+        if !verify_download(id, file.as_ptr(), (*update).checksum.as_ptr(), err) {
             break 'work;
         }
         // Downloads can take minutes. Capture the current launch options and service state after verification.
@@ -1401,18 +1464,19 @@ unsafe fn install_windows(
                 w!("")
             }
         };
-        let state: u32 = if *service_name != 0 { service_state(service_name) } else { 0 };
-        if (((state != 0) && (state != SERVICE_RUNNING)) && (state != SERVICE_STOPPED))
-            || ((state == 0) && (id == APP_PULSARR))
-        {
-            report_error(
-                err,
-                ERR_PROVIDER,
-                "The service is changing state or cannot be checked. Try again when it is running or stopped.",
-            );
-            break 'work;
-        }
-        let service_was_running: bool = state == SERVICE_RUNNING;
+        let service_was_running = if *service_name == 0 {
+            false
+        } else {
+            match service_state(service_name) {
+                Ok(SERVICE_RUNNING) => true,
+                Ok(SERVICE_STOPPED) => false,
+                Err(ERROR_SERVICE_DOES_NOT_EXIST) if id == APP_SABNZBD => false,
+                _ => {
+                    report_error(err, ERR_PROVIDER, "The service is changing state or cannot be checked. Try again when it is running or stopped.");
+                    break 'work;
+                }
+            }
+        };
         let process_name: *const u16 = if id == APP_PLEX { w!("Plex Media Server") } else { w!("SABnzbd") };
         if ((id != APP_PULSARR) && !service_was_running)
             && !get_running_application(
@@ -1428,7 +1492,12 @@ unsafe fn install_windows(
         }
         if service_was_running && (id == APP_SABNZBD) {
             let mut ids: [u32; 2] = [0; 2];
-            if proc_find(process_name, ids.as_mut_ptr(), 2) > 1 {
+            let matches = proc_find(process_name, ids.as_mut_ptr(), 2);
+            if matches < 0 {
+                report_error(err, ERR_PROVIDER, "Windows could not check which copies are running. Try again.");
+                break 'work;
+            }
+            if matches > 1 {
                 report_error(err, ERR_PROVIDER, "Multiple SABnzbd instances are running. Automatic installation is disabled to preserve their separate settings.");
                 break 'work;
             }
@@ -1615,7 +1684,7 @@ unsafe fn install_windows(
             };
         }
         if !running.is_null()
-            && !is_expected_process_running(process_name, (&raw const (*after).executable).cast::<u16>())
+            && is_expected_process_running(process_name, (*after).executable.as_ptr()) == Some(false)
         {
             let mut directory: [u16; PATHN] = [0; PATHN];
             let mut detail: [u16; 256] = [0; 256];
@@ -1659,7 +1728,7 @@ unsafe fn install_windows(
                 let mut attempt: i32 = 0;
                 while (attempt < 10) && !appeared {
                     appeared =
-                        is_expected_process_running(process_name, (&raw const (*after).executable).cast::<u16>());
+                        is_expected_process_running(process_name, (*after).executable.as_ptr()) == Some(true);
                     if !appeared {
                         Sleep(500);
                     }
@@ -1669,9 +1738,7 @@ unsafe fn install_windows(
             if appeared {
                 Sleep(3000);
             }
-            if !appeared
-                || !is_expected_process_running(process_name, (&raw const (*after).executable).cast::<u16>())
-            {
+            if !appeared || is_expected_process_running(process_name, (*after).executable.as_ptr()) != Some(true) {
                 {
                     finish_setup(out,STATE_ERROR,(&raw const (*after).version).cast::<u16>(),w!("The new version installed, but the previously running application did not stay running."));
                     ok = true;
@@ -1696,7 +1763,7 @@ unsafe fn install_windows(
         Some(service_ensure_running),
     );
     // Remove this invocation's downloaded installer, and all but the newest few installation logs.
-    if (file[0] != 0) && !installer_running {
+    if downloaded && !installer_running {
         DeleteFileW(file.as_ptr());
     }
     app_data_directory(base.as_mut_ptr(), PATHN);
@@ -1712,13 +1779,8 @@ unsafe fn install_windows(
     ok
 }
 
-unsafe fn in_list(text: *const u16, list: *mut *const u16, count: usize) -> bool {
-    for i in 0..count {
-        if str_ieq(text, *list.add(i)) {
-            return true;
-        }
-    }
-    false
+unsafe fn in_list(text: *const u16, list: &[*const u16]) -> bool {
+    list.iter().any(|&item| str_ieq(text, item))
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]
@@ -1744,7 +1806,7 @@ pub(crate) unsafe extern "system" fn count_plex_sessions(root: *const JsonValue,
     true
 }
 
-unsafe fn check_plex_usage(providers: *mut Providers, out: *mut UsageResult, err: *mut Err) -> bool {
+unsafe fn check_plex_usage(providers: *mut Providers, deadline: u64, out: *mut UsageResult, err: *mut Err) -> bool {
     let mut address: [u16; 256] = [0; 256];
     let mut token: [u16; 512] = [0; 512];
     let mut headers: [u16; 640] = wide_array(w!("Accept: application/json\r\n"));
@@ -1776,6 +1838,7 @@ unsafe fn check_plex_usage(providers: *mut Providers, out: *mut UsageResult, err
         request.url = address.as_ptr();
         request.headers = headers.as_ptr();
         request.timeout_ms = 30000;
+        request.deadline = deadline;
         if !send_request(providers, &raw mut request, &raw mut response, err) {
             break 'work;
         }
@@ -1824,9 +1887,10 @@ pub(crate) unsafe extern "system" fn read_sabnzbd_config(ini: *const u16, out: *
     let mut values: [[u16; KEYN]; 6] = zeroed();
     let mut line: [u16; KEYN + 128] = [0; KEYN + 128];
     let mut in_misc: bool = false;
+    let mut has_base = false;
     set_bytes(values.as_mut_ptr(), 0, size_of::<[[u16; KEYN]; 6]>());
     {
-        let mut p: *const u16 = ini;
+        let mut p = ini.add(usize::from(*ini == 0xfeff));
         while *p != 0 {
             let eol: *const u16 = wide_find(p, b'\n' as u16);
             let mut end: *const u16 = if !eol.is_null() { eol } else { p.add(wide_len(p)) };
@@ -1865,6 +1929,7 @@ pub(crate) unsafe extern "system" fn read_sabnzbd_config(ini: *const u16, out: *
             str_trim_chars(equals.add(1), w!("\""));
             for i in 0..6 {
                 if str_ieq(line.as_ptr(), NAMES[i]) {
+                    has_base |= i == 4;
                     str_copy((&raw mut values[i]).cast::<u16>(), KEYN, equals.add(1));
                     break;
                 }
@@ -1897,14 +1962,11 @@ pub(crate) unsafe extern "system" fn read_sabnzbd_config(ini: *const u16, out: *
         (*out).port = 8080;
     }
     let mut base: [u16; 256] = [0; 256];
-    str_copy(
-        base.as_mut_ptr(),
-        256,
-        if values[4][0] != 0 { (&raw mut values[4]).cast::<u16>() } else { w!("/sabnzbd") },
-    );
+    str_copy(base.as_mut_ptr(), 256, if has_base { values[4].as_ptr() } else { w!("/sabnzbd") });
     str_trim_chars(base.as_mut_ptr(), w!("/"));
     wide_format((&raw mut (*out).url_base).cast::<u16>(), 256, &[Text(w!("/")), Text(base.as_ptr())]);
     str_copy((&raw mut (*out).api_key).cast::<u16>(), KEYN, (&raw const values[5]).cast::<u16>());
+    erase(values.as_mut_ptr(), size_of::<[[u16; KEYN]; 6]>());
 }
 
 unsafe fn sabnzbd_api(config: *const SabnzbdConfig, mode: *const u16, dst: *mut u16, cap: usize) {
@@ -1941,6 +2003,34 @@ unsafe fn sabnzbd_api(config: *const SabnzbdConfig, mode: *const u16, dst: *mut 
     );
 }
 
+// A service with an explicit but unusable path must not check another profile.
+unsafe fn service_config_argument(command: *const u16, dst: *mut u16, cap: usize) -> bool {
+    let mut count = 0;
+    let arguments = proc_split_command_line(command, &raw mut count);
+    *dst = 0;
+    if arguments.is_null() {
+        return true;
+    }
+    let args = core::slice::from_raw_parts(arguments, count as usize);
+    let mut specified = false;
+    for (i, &arg) in args.iter().enumerate().skip(1) {
+        let path = if wide_cmp(arg, w!("-f")) == 0 || wide_cmp(arg, w!("--config-file")) == 0 {
+            args.get(i + 1).copied().unwrap_or(null_mut())
+        } else if wide_cmp_n(arg, w!("--config-file="), 14) == 0 {
+            arg.add(14)
+        } else {
+            continue;
+        };
+        specified = true;
+        if path_is_absolute(path) && wide_len_bounded(path, cap) < cap {
+            str_copy(dst, cap, path);
+        }
+        break;
+    }
+    LocalFree(arguments.cast());
+    specified
+}
+
 unsafe fn find_sabnzbd_config(dst: *mut u16, cap: usize) {
     // A SABnzbd Windows service is started with "-f <path to sabnzbd.ini>".
     let mut parameters: [u16; PATHN * 2] = [0; PATHN * 2];
@@ -1956,25 +2046,9 @@ unsafe fn find_sabnzbd_config(dst: *mut u16, cap: usize) {
         PATHN * 2,
     ) && !str_blank(parameters.as_ptr())
     {
-        let mut count: i32 = 0;
         wide_format(command.as_mut_ptr(), PATHN * 2 + 16, &[Text(w!("sabnzbd ")), Text(parameters.as_ptr())]);
-        let arguments: *mut *mut u16 = proc_split_command_line(command.as_ptr(), &raw mut count);
-        {
-            let mut i: i32 = 1;
-            while !arguments.is_null() && (i < (count - 1)) {
-                if ((wide_cmp(*arguments.add(i as usize), w!("-f")) == 0)
-                    || (wide_cmp(*arguments.add(i as usize), w!("--config-file")) == 0))
-                    && path_is_absolute(*arguments.add((i + 1) as usize))
-                {
-                    str_copy(dst, cap, *arguments.add((i + 1) as usize));
-                    LocalFree(arguments.cast::<void>());
-                    return;
-                }
-                i += 1;
-            }
-        }
-        if !arguments.is_null() {
-            LocalFree(arguments.cast::<void>());
+        if service_config_argument(command.as_ptr(), dst, cap) {
+            return;
         }
     }
     folder_local_app_data(base.as_mut_ptr(), PATHN);
@@ -1982,7 +2056,12 @@ unsafe fn find_sabnzbd_config(dst: *mut u16, cap: usize) {
     path_join(dst, cap, folder.as_ptr(), w!("sabnzbd.ini"));
 }
 
-unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, err: *mut Err) -> bool {
+unsafe fn check_sabnzbd_usage(
+    providers: *mut Providers,
+    deadline: u64,
+    out: *mut UsageResult,
+    err: *mut Err,
+) -> bool {
     const BUSY_HISTORY: [*const u16; 8] = [
         w!("Queued"),
         w!("QuickCheck"),
@@ -2002,6 +2081,9 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
     } else {
         find_sabnzbd_config(path.as_mut_ptr(), PATHN);
     }
+    if path[0] == 0 {
+        return report_error(err, ERR_PROVIDER, "SABnzbd's settings path is missing, relative, or too long.");
+    }
     let read: i32 = file_read_all(path.as_ptr(), ((16 * 1024) * 1024) as usize, &raw mut data, &raw mut length);
     if read == FR_MISSING {
         return report_error(err, ERR_PROVIDER, "SABnzbd's settings file (sabnzbd.ini) was not found.");
@@ -2014,6 +2096,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
     let mut queue: *mut JsonDoc = null_mut();
     let mut history: *mut JsonDoc = null_mut();
     let mut ok: bool = false;
+    erase(data, length);
     release(data);
     read_sabnzbd_config(ini, config);
     erase(ini, wide_len(ini) * size_of::<u16>());
@@ -2024,7 +2107,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             break 'work;
         }
         sabnzbd_api(config, w!("queue"), address.as_mut_ptr(), URLN);
-        if !get_json(providers, address.as_ptr(), null(), &raw mut queue, err) {
+        if !get_json(providers, deadline, address.as_ptr(), null(), &raw mut queue, err) {
             break 'work;
         }
         let q: *const JsonValue = json_get((*queue).root, w!("queue"));
@@ -2032,10 +2115,14 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
-        let mut slots: i32 = 0;
-        if (!json_int(json_get(q, w!("noofslots_total")), &raw mut slots)
-            && !json_int(json_get(q, w!("noofslots")), &raw mut slots))
-            || (slots < 0)
+        // Older servers omit the total. A malformed total is not an empty queue.
+        let total = json_get(q, w!("noofslots_total"));
+        let page = json_get(q, w!("noofslots"));
+        let mut slots = 0;
+        let mut visible = 0;
+        if !json_int(if total.is_null() { page } else { total }, &raw mut slots)
+            || slots < 0
+            || (!page.is_null() && (!json_int(page, &raw mut visible) || !(0..=slots).contains(&visible)))
         {
             report_error(err, ERR_PROVIDER, "SABnzbd did not report a valid queue size.");
             break 'work;
@@ -2054,7 +2141,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             break 'work;
         }
         sabnzbd_api(config, w!("history"), address.as_mut_ptr(), URLN);
-        if !get_json(providers, address.as_ptr(), null(), &raw mut history, err) {
+        if !get_json(providers, deadline, address.as_ptr(), null(), &raw mut history, err) {
             break 'work;
         }
         let h: *const JsonValue = json_get((*history).root, w!("history"));
@@ -2072,11 +2159,11 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             let mut item: *const JsonValue = (*items).first;
             while !item.is_null() {
                 let status: *const u16 = json_string(item, w!("status"));
-                if *status == 0 {
+                if str_blank(status) {
                     report_error(err, ERR_PROVIDER, "SABnzbd returned an incomplete history entry.");
                     break 'work;
                 }
-                if in_list(status, BUSY_HISTORY.as_ptr() as *mut *const u16, 8) {
+                if in_list(status, &BUSY_HISTORY) {
                     processing += 1;
                 }
                 item = (*item).next;
@@ -2099,12 +2186,13 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
 
 unsafe fn check_arr_usage(
     providers: *mut Providers,
+    deadline: u64,
     settings: *const ProgramSettings,
     out: *mut UsageResult,
     err: *mut Err,
 ) -> bool {
     // Frequent, short housekeeping that Radarr and Sonarr run on their own. These do not count as "in use".
-    const ROUTINE: [*const u16; 9] = [
+    const ROUTINE: [*const u16; 8] = [
         w!("RefreshMonitoredDownloads"),
         w!("CheckHealth"),
         w!("MessagingCleanup"),
@@ -2113,7 +2201,6 @@ unsafe fn check_arr_usage(
         w!("ApplicationUpdateCheck"),
         w!("ImportListSync"),
         w!("CleanUpRecycleBin"),
-        w!("Backup"),
     ];
     let name: *const u16 = app_name((*settings).id);
     let mut headers = Secret([0; ARR_HEADER]);
@@ -2129,7 +2216,7 @@ unsafe fn check_arr_usage(
             break 'work;
         }
         if !endpoint(&mut address, prefix, w!("api/v3/command"), err)
-            || !get_json(providers, address.as_ptr(), headers.0.as_ptr(), &raw mut commands, err)
+            || !get_json(providers, deadline, address.as_ptr(), headers.0.as_ptr(), &raw mut commands, err)
         {
             break 'work;
         }
@@ -2142,19 +2229,19 @@ unsafe fn check_arr_usage(
         {
             let mut command: *const JsonValue = (*(*commands).root).first;
             while !command.is_null() {
-                if (*json_string(command, w!("status")) == 0) || (*json_string(command, w!("name")) == 0) {
+                let status = json_string(command, w!("status"));
+                let task = json_string(command, w!("name"));
+                if str_blank(status) || str_blank(task) {
                     report_error(err, ERR_PROVIDER, "The application returned an incomplete task list.");
                     break 'work;
                 }
-                if !str_ieq(json_text(command, w!("status")), w!("started"))
-                    || in_list(json_text(command, w!("name")), ROUTINE.as_ptr() as *mut *const u16, 9)
-                {
+                if !str_ieq(status, w!("started")) || in_list(task, &ROUTINE) {
                     command = (*command).next;
                     continue;
                 }
                 let mut label: *const u16 = json_text(command, w!("commandName"));
                 if *label == 0 {
-                    label = json_text(command, w!("name"));
+                    label = task;
                 }
                 let mut listed: bool = false;
                 for i in 0..count {
@@ -2233,6 +2320,7 @@ pub(crate) unsafe extern "system" fn read_pulsarr_address(
 
 unsafe fn check_pulsarr_usage(
     providers: *mut Providers,
+    deadline: u64,
     settings: *const ProgramSettings,
     out: *mut UsageResult,
     err: *mut Err,
@@ -2272,6 +2360,7 @@ unsafe fn check_pulsarr_usage(
     str_trim(key.as_mut_ptr());
     request.url = address.as_ptr();
     request.timeout_ms = 30000;
+    request.deadline = deadline;
     let mut built: bool = true;
     if key[0] != 0 {
         built = header_line(&mut headers, b"X-API-Key", terminated(&key), err);
@@ -2318,9 +2407,9 @@ unsafe extern "system" fn provider_check(
     let providers: *mut Providers = context.cast::<Providers>();
     let mut err: Err = zeroed();
     let ok: bool = if ((*settings).id == APP_RADARR) || ((*settings).id == APP_SONARR) {
-        check_arr(providers, settings, result, &raw mut err)
+        check_arr(providers, deadline, settings, result, &raw mut err)
     } else {
-        check_installer(providers, (*settings).id, result, &raw mut err)
+        check_installer(providers, deadline, (*settings).id, result, &raw mut err)
     };
     if ok {
         return CALL_OK;
@@ -2421,10 +2510,10 @@ unsafe extern "system" fn provider_check_usage(
     let mut err: Err = zeroed();
 
     let ok: bool = match (*settings).id {
-        APP_PLEX => check_plex_usage(providers, result, &raw mut err),
-        APP_SABNZBD => check_sabnzbd_usage(providers, result, &raw mut err),
-        APP_RADARR | APP_SONARR => check_arr_usage(providers, settings, result, &raw mut err),
-        _ => check_pulsarr_usage(providers, settings, result, &raw mut err),
+        APP_PLEX => check_plex_usage(providers, deadline, result, &raw mut err),
+        APP_SABNZBD => check_sabnzbd_usage(providers, deadline, result, &raw mut err),
+        APP_RADARR | APP_SONARR => check_arr_usage(providers, deadline, settings, result, &raw mut err),
+        _ => check_pulsarr_usage(providers, deadline, settings, result, &raw mut err),
     };
     if ok {
         return CALL_OK;
@@ -2465,4 +2554,42 @@ unsafe fn finish_setup(out: *mut UpdateResult, state: i32, version: *const u16, 
         str_copy((&raw mut (*out).installed_version).cast(), VERN, version);
     }
     str_copy((&raw mut (*out).message).cast(), MSGN, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sabnzbd_uses_the_configured_service_profile() {
+        unsafe {
+            let mut path = [0; PATHN];
+            for command in [
+                w!("sabnzbd -f \"C:\\App Data\\sab.ini\""),
+                w!("sabnzbd --config-file \"C:\\App Data\\sab.ini\""),
+                w!("sabnzbd --config-file=\"C:\\App Data\\sab.ini\""),
+            ] {
+                assert!(service_config_argument(command, path.as_mut_ptr(), PATHN));
+                assert_eq!(path, wide_array(w!("C:\\App Data\\sab.ini")));
+                assert!(service_config_argument(command, path.as_mut_ptr(), 10));
+                assert_eq!(path[0], 0);
+            }
+            for command in [w!("sabnzbd -f"), w!("sabnzbd --config-file=relative.ini")] {
+                assert!(service_config_argument(command, path.as_mut_ptr(), PATHN));
+                assert_eq!(path[0], 0);
+            }
+            assert!(!service_config_argument(w!("sabnzbd -b0"), path.as_mut_ptr(), PATHN));
+        }
+    }
+
+    #[test]
+    fn sabnzbd_empty_base_uses_root() {
+        unsafe {
+            let mut config: SabnzbdConfig = zeroed();
+            read_sabnzbd_config(w!("\u{feff}[misc]\nurl_base = \"\"\nport = 9090\n"), &raw mut config);
+            let mut url = [0; URLN];
+            sabnzbd_api(&config, w!("queue"), url.as_mut_ptr(), URLN);
+            assert!(str_istarts(url.as_ptr(), w!("http://127.0.0.1:9090/api?mode=queue&")));
+        }
+    }
 }

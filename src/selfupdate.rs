@@ -175,8 +175,6 @@ pub(crate) unsafe extern "system" fn self_update_download(
         write_message(error, error_cap, "The download folder could not be created.");
         return false;
     }
-    // Only keep the setup program for this attempt.
-    files_prune(folder.as_ptr(), w!("*.exe"), 0, 0);
     wide_format(
         name.as_mut_ptr(),
         VERN + 64,
@@ -187,6 +185,12 @@ pub(crate) unsafe extern "system" fn self_update_download(
         ],
     );
     path_join(path.as_mut_ptr(), PATHN, folder.as_ptr(), name.as_ptr());
+    if path[0] == 0 || wide_len(path.as_ptr()) >= file_cap {
+        write_message(error, error_cap, "The setup program path is too long.");
+        return false;
+    }
+    // Only keep the setup program for this attempt.
+    files_prune(folder.as_ptr(), w!("*.exe"), 0, 0);
     let current: *mut Url = xmalloc::<Url>(size_of::<Url>());
     let next: *mut Url = xmalloc::<Url>(size_of::<Url>());
     let address: *mut u16 = xalloc::<u16>(size_of::<u16>() * URLN);
@@ -203,6 +207,7 @@ pub(crate) unsafe extern "system" fn self_update_download(
             request.url = address;
             request.timeout_ms = 60000;
             request.save_path = path.as_ptr();
+            request.save_create_new = true;
             request.max_bytes = MAX_INSTALLER_BYTES;
             request.deadline = deadline;
             let status: i32 = send.unwrap_or(http_send)(send_context, &raw mut request, &raw mut response);
@@ -250,7 +255,11 @@ pub(crate) unsafe extern "system" fn self_update_download(
     release(address);
     release(current);
     release(next);
-    if ok && !file_hash(path.as_ptr(), HASH_SHA256, hash.as_mut_ptr(), 80) {
+    if !ok {
+        // The sender removes partial writes. A failed create can mean another file exists.
+        return false;
+    }
+    if !file_hash(path.as_ptr(), HASH_SHA256, hash.as_mut_ptr(), 80) {
         ok = false;
         write_message(error, error_cap, "The downloaded setup program could not be read.");
     }
