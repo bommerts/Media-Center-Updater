@@ -41,7 +41,7 @@ struct TaskResult {
 unsafe fn task_name(dst: *mut u16, cap: usize, error: *mut u16, error_cap: usize) -> bool {
     let mut sid: [u16; 200] = [0; 200];
     if !current_user_sid(sid.as_mut_ptr(), 200) {
-        str_copy(error, error_cap, w!("Windows could not identify the signed-in user."));
+        write_message(error, error_cap, "Windows could not identify the signed-in user.");
         return false;
     }
     wide_format(dst, cap, &[Text(w!("Media Center Updater ")), Text(sid.as_ptr())]);
@@ -98,11 +98,11 @@ unsafe fn run_task_command(
     let status: i32 = proc_run(program.as_ptr(), arguments, count, 15000, true, true, &raw mut process);
     if status == PROC_TIMED_OUT {
         release(process.output);
-        str_copy(error, error_cap, w!("Windows Task Scheduler did not respond within 15 seconds."));
+        write_message(error, error_cap, "Windows Task Scheduler did not respond within 15 seconds.");
         return false;
     }
     if status != PROC_OK {
-        str_copy(error, error_cap, w!("Windows Task Scheduler could not be opened."));
+        write_message(error, error_cap, "Windows Task Scheduler could not be opened.");
         return false;
     }
     (*result).exit_code = process.exit_code;
@@ -162,7 +162,7 @@ pub(crate) unsafe fn startup_state(error: *mut u16, error_cap: usize) -> i32 {
             }
         }
         if state == STARTUP_UNKNOWN {
-            str_copy(error, error_cap, w!("Windows returned an unreadable startup task."));
+            write_message(error, error_cap, "Windows returned an unreadable startup task.");
         }
         xml_free(doc);
     }
@@ -181,26 +181,26 @@ unsafe fn startup_task_xml(xml: *mut StrBuf, error: *mut u16, error_cap: usize) 
     let mut program: [u16; PATHN] = [0; PATHN];
     let mut directory: [u16; PATHN] = [0; PATHN];
     if !current_user_sid(sid.as_mut_ptr(), 200) {
-        str_copy(error, error_cap, w!("Windows could not identify the signed-in user."));
+        write_message(error, error_cap, "Windows could not identify the signed-in user.");
         return false;
     }
     app_exe_path(program.as_mut_ptr(), PATHN);
     app_exe_directory(directory.as_mut_ptr(), PATHN);
-    sb_append(xml, w!("<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Start Media Center Updater in the notification area at sign-in.</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled>"));
+    sb_append_str(xml, "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Start Media Center Updater in the notification area at sign-in.</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled>");
     element(xml, w!("UserId"), sid.as_ptr());
-    sb_append(xml, w!("</LogonTrigger></Triggers><Principals><Principal id=\"Author\">"));
+    sb_append_str(xml, "</LogonTrigger></Triggers><Principals><Principal id=\"Author\">");
     element(xml, w!("UserId"), sid.as_ptr());
-    sb_append(xml, w!("<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"Author\"><Exec>"));
+    sb_append_str(xml, "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"Author\"><Exec>");
     element(xml, w!("Command"), program.as_ptr());
-    sb_append(xml, w!("<Arguments>--tray</Arguments>"));
+    sb_append_str(xml, "<Arguments>--tray</Arguments>");
     element(xml, w!("WorkingDirectory"), directory.as_ptr());
-    sb_append(xml, w!("</Exec></Actions></Task>"));
+    sb_append_str(xml, "</Exec></Actions></Task>");
     true
 }
 
 pub(crate) unsafe fn startup_set(enabled: bool, error: *mut u16, error_cap: usize) -> bool {
     if app_is_development() {
-        str_copy(error, error_cap, w!("Development copies cannot change the startup task."));
+        write_message(error, error_cap, "Development copies cannot change the startup task.");
         return false;
     }
     let mut name: [u16; 260] = [0; 260];
@@ -209,7 +209,7 @@ pub(crate) unsafe fn startup_set(enabled: bool, error: *mut u16, error_cap: usiz
     let mut result: TaskResult = zeroed();
     let ran: bool;
     if enabled && !is_administrator() {
-        str_copy(error, error_cap, w!("Restart Media Center Updater as administrator before enabling Windows startup. The startup task needs administrator permission to install updates without repeated prompts."));
+        write_message(error, error_cap, "Restart Media Center Updater as administrator before enabling Windows startup. The startup task needs administrator permission to install updates without repeated prompts.");
         return false;
     }
     if !task_name(name.as_mut_ptr(), 260, error, error_cap) {
@@ -230,7 +230,7 @@ pub(crate) unsafe fn startup_set(enabled: bool, error: *mut u16, error_cap: usiz
                 && file_write_all(temporary.as_ptr(), content.cast::<void>(), bytes);
             release(content);
             if !written {
-                str_copy(error, error_cap, w!("The startup task could not be prepared."));
+                write_message(error, error_cap, "The startup task could not be prepared.");
             }
         }
         sb_free(&raw mut xml);
@@ -270,7 +270,7 @@ pub(crate) unsafe fn startup_set(enabled: bool, error: *mut u16, error_cap: usiz
 
 pub(crate) unsafe fn restart_elevated(in_tray: bool, error: *mut u16, error_cap: usize) -> bool {
     if app_is_development() {
-        str_copy(error, error_cap, w!("Development copies only check for updates."));
+        write_message(error, error_cap, "Development copies only check for updates.");
         return false;
     }
     let mut program: [u16; PATHN] = [0; PATHN];
@@ -291,7 +291,7 @@ pub(crate) unsafe fn restart_elevated(in_tray: bool, error: *mut u16, error_cap:
     }
     win_error_text(GetLastError(), error, error_cap);
     if *error == 0 {
-        str_copy(error, error_cap, w!("Windows could not start an administrator instance."));
+        write_message(error, error_cap, "Windows could not start an administrator instance.");
     }
     false
 }

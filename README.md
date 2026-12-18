@@ -188,63 +188,63 @@ Use `history` for 9,000 log entries or `daily` for two daily schedules. Supply t
 
 ### Comparison on Windows x64
 
-Compared with optimized C, Rust cut median opening time by 8.2% with an empty history and 12.0% with 9,000 activity entries. The release EXE shrank by 86 KiB (20.9%). Rust used 386 KiB less working memory at startup and 466 KiB less after the two delayed services finished. All three versions took about 109 ms to check those services. The assembly EXE was the smallest.
+The new Rust EXE is **244.5 KiB** with the full icon and Windows resources. It is 81 KiB smaller than the previous Rust build (24.9%) and 12 KiB smaller than assembly (4.7%). Compared with previous Rust, repeat Radarr checks took 24.8% less time. Checking Radarr and Sonarr together took 15.5% less time. When each server reply took an extra 50 ms, all three versions took about 107 ms.
 
-Measured December 17, 2026 on Windows 11 x64 (build 26300) with an AMD Ryzen 9 9950X3D. All three builds used version 0.4.7. Optimized C (`7c82059`) used MSVC 14.52 with `/O2`. This branch used Rust 1.99.1 with release optimizations and link-time optimization. Assembly (`bce8faf`) used Microsoft `ml64`. Each workload had a warm-up followed by all six orders in rotation. The tables show medians. Small differences can reflect normal variation.
+Measured December 17, 2026 on Windows 11 x64 (build 26300) with an AMD Ryzen 9 9950X3D. All three builds are version 0.4.7. Both Rust builds use Rust 1.99.1 with link-time optimization. The new build uses `opt-level = "s"` and the Windows [segment heap](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). The [previous Rust comparison](https://github.com/bommerts/Media-Center-Updater/blob/3886a0bbfe204f94324eccecb77ed015ea4075d7/README.md#comparison-on-windows-x64) includes the earlier C results. [Assembly](https://github.com/bommerts/Media-Center-Updater/tree/bce8fafc7bb9445c47d135ff19038cf432fa7035) uses Microsoft ml64. Results are medians across all six launch orders. Small differences can reflect normal timing variation.
 
-| Desktop task | Rounds | Optimized C | Rust | Assembly |
+| Desktop task | Rounds | Previous Rust | New Rust | Assembly |
 | --- | ---: | ---: | ---: | ---: |
-| Open the app (ms) | 36 | 108.9 | 99.9 | 108.9 |
-| Open with history (ms) | 36 | 135.2 | 119.0 | 132.5 |
-| Open with daily schedules (ms) | 24 | 106.6 | 98.6 | 101.4 |
-| Open Settings (ms) | 36 | 9.84 | 9.12 | 9.72 |
-| First Radarr check (ms) | 30 | 16.58 | 15.56 | 17.04 |
-| Repeat Radarr check (ms) | 24 | 5.47 | 5.34 | 5.42 |
-| Check two local apps (ms) | 24 | 9.100 | 8.887 | 9.076 |
-| Check two delayed apps (ms) | 24 | 109.42 | 109.32 | 109.54 |
-| Exit the app (ms) | 36 | 16.76 | 16.41 | 17.61 |
+| Open the app (ms) | 60 | 81.00 | 78.70 | 88.71 |
+| Open with 9,000 entries (ms) | 42 | 88.81 | 86.96 | 95.81 |
+| Open with two schedules (ms) | 36 | 82.16 | 80.78 | 88.47 |
+| Open Settings (ms) | 60 | 8.97 | 8.99 | 9.60 |
+| Open Settings with history (ms) | 42 | 8.03 | 8.21 | 8.57 |
+| First Radarr check (ms) | 30 | 19.02 | 17.63 | 20.56 |
+| Repeat Radarr check (ms) | 30 | 4.58 | 3.45 | 5.00 |
+| Radarr and Sonarr (ms) | 30 | 8.02 | 6.77 | 7.99 |
+| Both apps with delay (ms) | 30 | 107.50 | 106.56 | 107.85 |
+| Exit (ms) | 60 | 16.07 | 15.82 | 16.58 |
+| Exit with history (ms) | 42 | 18.08 | 17.69 | 18.64 |
 
-The main desktop comparison used 198 measured launches per build. Each ran on a private desktop with a fresh development profile, automatic checks disabled and no installations. Startup tests disabled all five monitored apps. Opening time ends when **Check for updates** becomes available. The history test reads the latest 30 of 9,000 entries. The daily test starts with both schedules in daily mode. Settings and exit use the empty-history launches.
+Each build had 228 timed launches plus warm-ups, followed by six separate stress runs. The desktop tests used a private desktop and fresh development profiles with automatic checks and installations disabled. Startup tests disabled monitoring. Opening time ends when the Check button becomes available. The history test shows the latest 30 entries. The schedule test sets both schedules to daily. The first Settings and exit rows use empty-history runs.
 
-For the check timings, a separate driver enabled Radarr or both Radarr and Sonarr and supplied test keys and local servers. Each check runs from the click until the button is available again and the window responds. The first check includes saving the key. Repeat checks use the median of the last 20 of 30 per launch. The two-app tests use the last eight of nine with no added delay, or the last three of four with 50 ms added to each of two replies per app. No live updates or installs ran.
+Each check starts with a click and ends when the button is enabled and the window responds. Local servers supplied test data. The first Radarr check includes saving the key. Repeat times use the last 20 of 30 checks per launch. The two-app rows use the last eight of nine checks, or the last three of four with 50 ms added to each of two replies per app.
 
-The Rust desktop driver above repeated the empty-history test for 72 more rounds per version. Median opening times were 97.51 ms for C, 92.63 ms for Rust and 99.13 ms for assembly. Rust used less working memory than C in all 72 rounds. Its median working set was 356 KiB smaller, with 44 KiB less private memory.
-
-In a separate compatibility test, the three development builds took turns opening a temporary profile over seven launches. All three reused the encrypted test keys without anyone having to type them again, kept both schedules and preserved the previous activity entries. The Rust window also matched the C window pixel for pixel in 22 views covering both schedules, both themes, scrolling and resizing.
-
-| Resource | Rounds | Optimized C | Rust | Assembly |
+| Resource | Rounds | Previous Rust | New Rust | Assembly |
 | --- | ---: | ---: | ---: | ---: |
-| Release EXE (KiB) | 1 | 411.5 | 325.5 | 256.5 |
-| Idle working set (MiB) | 36 | 31.93 | 31.55 | 31.82 |
-| Idle private memory (MiB) | 36 | 5.39 | 5.34 | 5.39 |
-| After checks, working set (MiB) | 24 | 35.76 | 35.31 | 35.52 |
-| After checks, private (MiB) | 24 | 7.03 | 6.76 | 6.88 |
-| Peak working set (MiB) | 24 | 35.80 | 35.36 | 35.59 |
-| Startup CPU cycles (million) | 36 | 688 | 657 | 681 |
-| Startup controls | 36 | 177 | 155 | 177 |
-| Controls with history | 36 | 267 | 245 | 267 |
+| Release EXE (KiB) | 1 | 325.5 | 244.5 | 256.5 |
+| Idle working set (MiB) | 60 | 31.55 | 31.44 | 31.79 |
+| Idle private memory (MiB) | 60 | 5.37 | 5.21 | 5.38 |
+| Private memory with history (MiB) | 42 | 5.27 | 5.25 | 5.32 |
+| Private memory after Radarr (MiB) | 30 | 6.24 | 6.23 | 6.28 |
+| Private memory after both apps (MiB) | 30 | 7.13 | 6.39 | 7.26 |
+| Working set after delayed checks (MiB) | 30 | 35.42 | 35.00 | 35.81 |
+| Private memory after delayed checks (MiB) | 30 | 6.97 | 6.36 | 7.36 |
+| Peak working set (MiB) | 30 | 35.47 | 35.02 | 35.86 |
+| Working set after 1,200 checks (MiB) | 6 | 38.53 | 36.21 | 40.11 |
+| Private memory after 1,200 checks (MiB) | 6 | 10.36 | 7.51 | 11.95 |
+| Startup CPU cycles (million) | 60 | 578.8 | 569.4 | 610.9 |
+| Repeat Radarr CPU cycles (million) | 30 | 25.0 | 19.6 | 26.6 |
+| Startup controls | 60 | 155 | 145 | 177 |
+| Controls with history | 42 | 245 | 235 | 267 |
 
-The EXE sizes include the icon and Windows resources. Memory and CPU measurements use the development builds. Idle samples were taken 600 ms after the Check button became available. The after-check sample and peak come from the two delayed servers. The working set includes shared pages. Private memory is the process's private committed memory.
+Idle memory was sampled 600 ms after the window was ready, or 200 ms with history. The working set includes shared pages. Private memory counts the memory Windows commits for the process alone. The Radarr and two-app rows use immediate replies. The peak working set comes from the delayed checks. Each stress run made 1,200 consecutive checks with two daily schedules configured, alternating success and simulated HTTP 401 and 502 errors. Private memory grew during the stress test in all three builds. At the end, the new Rust build used 27.5% less private memory than previous Rust and 37.1% less than assembly.
 
-In a separate stress test, each development build ran 1,200 consecutive checks with both daily schedules configured and automatic checks disabled. The two local servers alternated between success and simulated HTTP 401 and 502 errors. Private memory grew during each run. After the last check, C used 16.09 MiB, Rust used 13.94 MiB and assembly used 15.64 MiB. The corresponding working sets were 44.15, 42.04 and 43.55 MiB. These are single runs per build.
-
-A diagnostic Rust build counted 9,011 allocations through the app's heap helpers over 300 checks. At each 30-check interval, the number of outstanding allocations from those helpers was zero. This count excludes memory managed by Windows and its libraries.
-
-| Operation | Rounds | Optimized C | Rust | Assembly |
+| Operation | Rounds | Previous Rust | New Rust | Assembly |
 | --- | ---: | ---: | ---: | ---: |
-| Process Radarr replies (ns) | 36 | 678.3 | 538.8 | 848.4 |
-| Parse release details (ns) | 36 | 711.7 | 584.6 | 753.8 |
-| Read 64 Plex sessions (µs) | 36 | 6.51 | 4.54 | 6.30 |
-| Parse XML settings (ns) | 36 | 364.9 | 310.2 | 406.9 |
-| Compare two versions (ns) | 36 | 13.15 | 12.63 | 14.12 |
-| Load settings (µs) | 36 | 26.51 | 26.48 | 26.81 |
-| Load recent activity (µs) | 36 | 33.32 | 29.59 | 34.48 |
-| Read startup setting (ms) | 288 | 3.72 | 3.65 | 3.72 |
-| Launch options fallback (ms) | 288 | 27.95 | 27.41 | 27.55 |
+| Process Radarr replies (ns) | 96 | 526.0 | 519.9 | 809.4 |
+| Parse release details (ns) | 96 | 562.7 | 451.0 | 687.1 |
+| Read 64 Plex sessions (µs) | 96 | 4.54 | 4.29 | 6.01 |
+| Read XML settings (ns) | 96 | 299.7 | 289.4 | 395.0 |
+| Compare versions (ns) | 96 | 12.27 | 11.46 | 13.98 |
+| Load settings (µs) | 96 | 24.05 | 23.85 | 24.95 |
+| Read recent activity (µs) | 96 | 28.55 | 26.29 | 31.85 |
+| Check startup task (ms) | 96 | 3.106 | 3.154 | 3.183 |
+| Read launch options (ms) | 96 | 24.456 | 24.630 | 24.582 |
 
-The first seven operations used one compiled copy of `Tests\benchmark.c` linked separately with each release core and timed on the same logical processor. The Windows tests combined two runs of 96 and 192 samples per build, with a fresh process for each sample. They queried a missing task and the benchmark process itself. Service startup costs can vary.
+All three release cores used the same compiled C benchmark driver. Each test program used its app’s Windows settings without elevation. The seven offline tests ran on the same logical processor. The two Windows lookups took 0.05 ms and 0.17 ms longer than in previous Rust. Each sample queried a missing test task and the benchmark process itself in a fresh process. In a separate simulation without the UI, two applications with 50 ms replies took 203.1 ms in sequence and 101.9 ms in parallel in the new Rust build (median of 6 runs).
 
-For the separate simulated 50 ms checks, Rust averaged 202.4 ms sequentially and 101.8 ms in parallel across eight checks per mode (median of six runs). These timings exclude the UI.
+In a separate compatibility test, all three builds took turns opening one temporary profile. Across nine launches they reused the encrypted test keys and preserved both schedules and all 180 activity records. The previous and new Rust windows matched pixel for pixel in 40 views across both themes, scrolling, resizing, schedules and history. The history reader also matched the previous version in 2,000 comparisons with varying row limits, damaged lines, duplicate keys and mixed offsets.
 
 ## License
 

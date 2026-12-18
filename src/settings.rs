@@ -336,12 +336,12 @@ pub(crate) unsafe extern "system" fn store_load(store: *mut SettingsStore, setti
     if !ok {
         // Keep the original file for diagnosis; never silently resume an unknown schedule.
         settings_defaults(settings);
-        str_copy((&raw mut (*store).load_warning).cast::<u16>(), 256, w!("Settings could not be loaded. The schedule is off. Review Settings and choose Save connections to back up and replace the original file."));
+        write_message((&raw mut (*store).load_warning).cast::<u16>(), 256, "Settings could not be loaded. The schedule is off. Review Settings and choose Save connections to back up and replace the original file.");
         return;
     }
     if key_failed {
         (*settings).schedule_enabled = false;
-        str_copy((&raw mut (*store).load_warning).cast::<u16>(), 256, w!("A saved API key could not be read. Review the keys, choose Save connections, then enable the schedule again."));
+        write_message((&raw mut (*store).load_warning).cast::<u16>(), 256, "A saved API key could not be read. Review the keys, choose Save connections, then enable the schedule again.");
     }
 }
 
@@ -454,7 +454,7 @@ unsafe fn save(
     error_cap: usize,
 ) -> bool {
     if !(0..=APP_COUNT).contains(&(*settings).program_count) {
-        str_copy(error, error_cap, w!("The number of applications is invalid."));
+        write_message(error, error_cap, "The number of applications is invalid.");
         return false;
     }
     let recovery: bool = (*store).load_warning[0] != 0;
@@ -573,7 +573,7 @@ unsafe fn save(
     }
     sb_append(&raw mut sb, w!("\n  ]\n}"));
     if !ok {
-        str_copy(error, error_cap, w!("Windows could not encrypt an API key."));
+        write_message(error, error_cap, "Windows could not encrypt an API key.");
     } else {
         let mut path: [u16; PATHN] = [0; PATHN];
         let mut temporary: [u16; PATHN] = [0; PATHN];
@@ -730,6 +730,45 @@ pub(crate) unsafe extern "system" fn store_read_recent_activity(
     read_recent_activity(store, max_entries, |_| entries)
 }
 
+// A full list cannot use an older entry or an earlier line with the
+// same time. Read the timestamp written by store_log before decoding
+// the rest. Other formats and possible duplicate keys use the full parser.
+pub(crate) fn can_skip_activity(line: &[u8], cutoff: i64) -> bool {
+    const STAMP_LEN: usize = "yyyy-MM-ddTHH:mm:ss.fffffff+hh:mm".len();
+    let Some((stamp, tail)) = line.strip_prefix(br#"{"Time":""#).and_then(<[u8]>::split_first_chunk::<STAMP_LEN>)
+    else {
+        return false;
+    };
+    if tail.first() != Some(&b'"') || tail.len() < 17 {
+        return false;
+    }
+    // A later Time key wins. Fall back on any "Ti" or escape, including
+    // escaped key names. Two loads check 16 possible starting positions.
+    let mut i = tail.len() - 17;
+    loop {
+        // SAFETY: both 16-byte windows are within the last 17 bytes or earlier.
+        unsafe {
+            let p = tail.as_ptr().add(i);
+            let a = _mm_loadu_si128(p.cast());
+            let b = _mm_loadu_si128(p.add(1).cast());
+            let name = _mm_and_si128(
+                _mm_cmpeq_epi8(a, _mm_set1_epi8(b'T' as i8)),
+                _mm_cmpeq_epi8(b, _mm_set1_epi8(b'i' as i8)),
+            );
+            let escaped = _mm_cmpeq_epi8(a, _mm_set1_epi8(b'\\' as i8));
+            if _mm_movemask_epi8(_mm_or_si128(name, escaped)) != 0 {
+                return false;
+            }
+        }
+        if i == 0 {
+            break;
+        }
+        i = i.saturating_sub(16);
+    }
+    let text = stamp.map(u16::from);
+    date_time(&text).is_some_and(|when| when.ticks <= cutoff)
+}
+
 // Request only as many rows as we can display, or none for an empty log.
 // The caller supplies writable storage for that capacity and owns it on return.
 #[inline(never)]
@@ -823,7 +862,11 @@ pub(crate) unsafe fn read_recent_activity(
     }
     let buffer = core::slice::from_raw_parts(data, length);
     for span in &spans[..lines as usize] {
-        let Some(root) = reader.read(&buffer[span.start..span.start + span.length]) else {
+        let line = &buffer[span.start..span.start + span.length];
+        if count == capacity && can_skip_activity(line, (*entries.add(order[count - 1])).time.ticks) {
+            continue;
+        }
+        let Some(root) = reader.read(line) else {
             continue;
         };
         let mut when: DateTimeOffset = zeroed();

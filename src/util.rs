@@ -6,9 +6,14 @@ pub(crate) unsafe fn str_copy_n(dst: *mut u16, cap: usize, src: *const u16, coun
     if cap == 0 {
         return;
     }
-    let mut i: usize = 0;
-    while ((i < count) && ((i + 1) < cap)) && (*src.add(i) != 0) {
-        *dst.add(i) = *src.add(i);
+    let limit = count.min(cap - 1);
+    let mut i = 0;
+    while i < limit {
+        let ch = *src.add(i);
+        if ch == 0 {
+            break;
+        }
+        *dst.add(i) = ch;
         i += 1;
     }
     *dst.add(i) = 0;
@@ -149,6 +154,15 @@ unsafe fn sb_reserve(sb: *mut StrBuf, extra: usize) {
         (*sb).cap *= 2;
     }
     (*sb).p = xrealloc::<u16>((*sb).p, (*sb).cap * size_of::<u16>());
+}
+
+// UTF-8 needs at most one UTF-16 unit per byte, plus the terminator.
+#[inline(never)]
+pub(crate) unsafe fn sb_append_str(sb: *mut StrBuf, text: &str) {
+    sb_reserve(sb, text.len());
+    let tail = (*sb).p.add((*sb).len);
+    write_message(tail, text.len() + 1, text);
+    (*sb).len += wide_len(tail);
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]
@@ -470,63 +484,62 @@ pub(crate) unsafe extern "system" fn dir_create(path: *const u16) -> bool {
         || (result as u32 == ERROR_FILE_EXISTS)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PruneFile {
-    name: [u16; MAX_PATH as usize],
-    written: i64,
-}
+// The only protected files are the newest installer logs. Keep that
+// small set while enumerating, even if a directory has thousands of files.
+pub(crate) unsafe fn files_prune(folder: *const u16, pattern: *const u16, keep: usize, min_age_hours: i32) -> i32 {
+    #[derive(Clone, Copy)]
+    struct File {
+        name: [u16; MAX_PATH as usize],
+        written: i64,
+    }
 
-pub(crate) unsafe fn files_prune(folder: *const u16, pattern: *const u16, keep: i32, min_age_hours: i32) -> i32 {
-    let mut path: [u16; PATHN] = [0; PATHN];
-    let mut found: WIN32_FIND_DATAW = zeroed();
-    let mut files: *mut PruneFile = null_mut();
-    let mut count: i32 = 0;
-    let mut capacity: i32 = 0;
-    let mut deleted: i32 = 0;
+    let mut path = [0; PATHN];
     path_join(path.as_mut_ptr(), PATHN, folder, pattern);
-    let search: *mut void = FindFirstFileW(path.as_ptr(), &raw mut found);
+    // A full buffer may have truncated the search pattern.
+    if terminated(&path).len() == PATHN - 1 {
+        return 0;
+    }
+    let prefix = path_filename(path.as_ptr()).offset_from_unsigned(path.as_ptr());
+    let mut newest = [File { name: [0; MAX_PATH as usize], written: 0 }; INSTALLER_LOGS_KEPT];
+    let Some(newest) = newest.get_mut(..keep) else { return 0 };
+    let mut retained = 0;
+    let mut deleted = 0;
+    let mut found = WIN32_FIND_DATAW::default();
+    let search = FindFirstFileW(path.as_ptr(), &raw mut found);
     if search == INVALID_HANDLE_VALUE {
         return 0;
     }
+    let cutoff = time_now() - min_age_hours as i64 * TICKS_PER_HOUR;
     loop {
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            if FindNextFileW(search, &raw mut found) == 0 {
-                break;
+        if found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            let mut file = File {
+                name: found.cFileName,
+                written: ((found.ftLastWriteTime.dwHighDateTime as i64) << 32)
+                    | found.ftLastWriteTime.dwLowDateTime as i64,
+            };
+            if retained < keep {
+                newest[retained] = file;
+                retained += 1;
+            } else {
+                if let Some(oldest) = newest.iter_mut().min_by_key(|entry| entry.written) {
+                    if file.written > oldest.written {
+                        core::mem::swap(&mut file, oldest);
+                    }
+                }
+                // Delete only a complete name, never a truncated path.
+                let name = terminated(&file.name);
+                if file.written <= cutoff && name.len() < PATHN - prefix {
+                    path[prefix..prefix + name.len()].copy_from_slice(name);
+                    path[prefix + name.len()] = 0;
+                    deleted += i32::from(DeleteFileW(path.as_ptr()) != 0);
+                }
             }
-            continue;
         }
-        if count == capacity {
-            capacity = if capacity != 0 { capacity * 2 } else { 32 };
-            files = xrealloc::<PruneFile>(files, size_of::<PruneFile>() * capacity as usize);
-        }
-        str_copy(
-            (&raw mut (*files.add(count as usize)).name).cast::<u16>(),
-            MAX_PATH as usize,
-            (&raw const found.cFileName).cast::<u16>(),
-        );
-        (*files.add(count as usize)).written =
-            ((found.ftLastWriteTime.dwHighDateTime as i64) << 32) | found.ftLastWriteTime.dwLowDateTime as i64;
-        count += 1;
         if FindNextFileW(search, &raw mut found) == 0 {
             break;
         }
     }
     FindClose(search);
-    if (keep > 0) && (count > keep) {
-        sort_by_time(files, count as usize);
-    }
-    let newest_allowed: i64 = time_now() - (min_age_hours as i64 * TICKS_PER_HOUR);
-    for i in if keep < 0 { 0 } else { keep }..count {
-        if (*files.add(i as usize)).written > newest_allowed {
-            continue;
-        }
-        path_join(path.as_mut_ptr(), PATHN, folder, (&raw const (*files.add(i as usize)).name).cast::<u16>());
-        if DeleteFileW(path.as_ptr()) != 0 {
-            deleted += 1;
-        }
-    }
-    release(files);
     deleted
 }
 
@@ -770,7 +783,7 @@ pub(crate) unsafe extern "system" fn dto_now() -> DateTimeOffset {
 }
 
 // Parse the saved ISO date and offset, retaining .NET's 100 ns precision.
-fn date_time(mut input: &[u16]) -> Option<DateTimeOffset> {
+pub(crate) fn date_time(mut input: &[u16]) -> Option<DateTimeOffset> {
     #[inline]
     fn digits<const N: usize>(input: &mut &[u16]) -> Option<u16> {
         let (head, tail) = input.split_first_chunk::<N>()?;
@@ -927,8 +940,4 @@ pub(crate) unsafe fn time_format_local(
     GetDateFormatEx(null(), 0, &raw mut local, date_format, date.as_mut_ptr(), 80, null());
     GetTimeFormatEx(null(), 0, &raw mut local, time_format, time.as_mut_ptr(), 80);
     wide_format(dst, cap, &[Text(date.as_ptr()), Text(joiner), Text(time.as_ptr())]);
-}
-
-unsafe fn sort_by_time(files: *mut PruneFile, len: usize) {
-    core::slice::from_raw_parts_mut(files, len).sort_unstable_by_key(|a| core::cmp::Reverse(a.written));
 }

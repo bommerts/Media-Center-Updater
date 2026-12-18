@@ -45,6 +45,95 @@ fn reject_invalid_provider_addresses() {
 }
 
 #[test]
+fn installer_paths_stay_within_the_release_directory() {
+    let allowed = |url: &str| unsafe { self_update_is_allowed_download(wide(url).as_ptr()) };
+    let base = "https://github.com/bommerts/Media-Center-Updater/releases/download/";
+    let file = "v1/MediaCenterUpdater-1-Setup.exe";
+    let url = format!("{base}{file}");
+    assert!(allowed(&url));
+    assert!(allowed(&url.to_uppercase()));
+    assert!(allowed(&format!("{url}?download=1#asset")));
+    for bad in [
+        url.replace("https:", "http:"),
+        url.replace("github.com", "github.com.invalid"),
+        url.replace("github.com", "user@github.com"),
+        url.replace("download/", "downloads/"),
+        url.replace("/v1/", "/../v1/"),
+        url.replace("/v1/", "/%2e%2e/v1/"),
+        format!("{url}.txt"),
+        format!("{base}readme?file={file}"),
+        format!("{base}{}-Setup.exe", "x".repeat(URLN)),
+    ] {
+        assert!(!allowed(&bad), "{bad}");
+    }
+}
+
+#[test]
+fn json_keywords_require_the_entire_word() {
+    let mut lines = JsonLines::new();
+    for (word, kind) in [("true", JSON_TRUE), ("false", JSON_FALSE), ("null", JSON_NULL)] {
+        for n in 0..word.len() {
+            assert!(lines.read(&word.as_bytes()[..n]).is_none());
+        }
+        assert!(lines.read(format!("{word}x").as_bytes()).is_none());
+        assert_eq!(lines.read(word.as_bytes()).unwrap().kind, kind);
+        assert!(lines.read(format!("[ {word}, {word} ]").as_bytes()).is_some());
+    }
+}
+
+#[test]
+fn xml_values_outlive_the_input_in_all_encodings() {
+    let source =
+        r#"<config xmlns="local">before<x:key id="a">München 🎵</x:key><empty/><note>A&amp;B</note>after</config>"#;
+    let mut wide_source = wide(source);
+    let mut utf8 = source.as_bytes().to_vec();
+    let mut little: Vec<u8> =
+        [0xfeff].into_iter().chain(source.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    let mut big: Vec<u8> = [0xfeff].into_iter().chain(source.encode_utf16()).flat_map(u16::to_be_bytes).collect();
+    unsafe {
+        let wide_doc = xml_parse_text(wide_source.as_ptr());
+        assert_eq!(wide_source, wide(source));
+        wide_source.fill(0);
+        let docs = [
+            wide_doc,
+            xml_parse(utf8.as_ptr(), utf8.len()),
+            xml_parse(little.as_ptr(), little.len()),
+            xml_parse(big.as_ptr(), big.len()),
+        ];
+        utf8.fill(0);
+        little.fill(0);
+        big.fill(0);
+        for doc in docs {
+            let root = doc.as_ref().unwrap().root;
+            assert_eq!(wide_cmp((*root).xmlns, w!("local")), 0);
+            assert_eq!(wide_cmp((*root).text, w!("beforeMünchen 🎵A&Bafter")), 0);
+            for (name, content) in [("key", "München 🎵"), ("empty", ""), ("note", "A&B")] {
+                let child = xml_child(root, wide(name).as_ptr()).as_ref().unwrap();
+                assert_eq!(wide_cmp(child.text, wide(content).as_ptr()), 0);
+            }
+            xml_free(doc);
+        }
+    }
+}
+
+#[test]
+fn static_messages_fit_the_destination() {
+    for value in ["", "Checking", "Abc 🎵 München", "A long message across two vector boundaries."] {
+        let expected = wide(value);
+        for cap in 0..64 {
+            let mut buf = [0xcccc; 65];
+            unsafe { write_message(buf.as_mut_ptr(), cap, value) };
+            if cap != 0 {
+                let n = (cap - 1).min(expected.len() - 1);
+                assert_eq!(&buf[..n], &expected[..n]);
+                assert_eq!(buf[n], 0);
+            }
+            assert_eq!(buf[cap], 0xcccc);
+        }
+    }
+}
+
+#[test]
 fn erase_only_the_requested_range() {
     for offset in 0..32 {
         for length in 0..80 {
@@ -231,6 +320,91 @@ fn activity_storage_follows_the_available_rows() {
             assert_eq!(terminated(&entries[0].application), terminated(&wide("new")));
         }
         assert!(entries[0].time.ticks > entries[1].time.ticks);
+    }
+}
+
+#[test]
+fn history_shortcut_respects_offsets_ties_and_duplicate_keys() {
+    let cutoff = date_time(terminated(&wide("2026-12-17T12:00:00Z"))).unwrap().ticks;
+    let line = |stamp: &str, extra: &str| format!(r#"{{"Time":"{stamp}","Message":"A sample message"{extra}}}"#);
+    let old = "2026-12-17T12:59:59.9999999+01:00";
+    assert!(can_skip_activity(line(old, "").as_bytes(), cutoff));
+    assert!(can_skip_activity(line("2026-12-17T07:00:00.0000000-05:00", "").as_bytes(), cutoff));
+    assert!(!can_skip_activity(line("2026-12-17T07:00:00.0000001-05:00", "").as_bytes(), cutoff));
+    assert!(!can_skip_activity(line("2026-12-17T07:00:00Z", "").as_bytes(), cutoff));
+    assert!(!can_skip_activity(line("2026-02-30T01:00:00.0000000+00:00", "").as_bytes(), cutoff));
+    for width in 0..65 {
+        let extra = " ".repeat(width);
+        for key in ["Time", r"T\u0069me", r"\u0054ime"] {
+            let field = format!(r#",{extra}"{key}":"2027-01-01T00:00:00Z""#);
+            let bytes = line(old, &field);
+            assert!(!can_skip_activity(bytes.as_bytes(), cutoff));
+        }
+    }
+}
+
+struct PruneDir(std::path::PathBuf);
+
+impl PruneDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("mcu-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for PruneDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn pruning_skips_paths_that_would_truncate_a_filename() {
+    use std::{fs, os::windows::ffi::OsStrExt, time::Duration};
+    let dir = PruneDir::new("long-path");
+    let mut nested = fs::canonicalize(&dir.0).unwrap();
+    while nested.as_os_str().encode_wide().count() < PATHN - 180 {
+        nested.push("x".repeat(90));
+    }
+    fs::create_dir_all(&nested).unwrap();
+    let folder: Vec<_> = nested.as_os_str().encode_wide().chain([0]).collect();
+    // A truncated installer path would point at the unrelated file.
+    let prefix = "y".repeat(PATHN - folder.len() - 1);
+    let unrelated = nested.join(&prefix);
+    let installer = nested.join(format!("{prefix}.exe"));
+    let short = nested.join("old.exe");
+    fs::write(&unrelated, "keep").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+    for path in [&installer, &short] {
+        fs::File::create(path).unwrap().set_modified(old).unwrap();
+    }
+    assert_eq!(unsafe { files_prune(folder.as_ptr(), w!("*.exe"), 0, 24) }, 1);
+    assert!(unrelated.is_file() && installer.is_file() && !short.exists());
+}
+
+#[test]
+fn pruning_keeps_the_newest_logs_across_directory_batches() {
+    use std::{fs, os::windows::ffi::OsStrExt, time::Duration};
+    let dir = PruneDir::new("prune");
+    let name: Vec<_> = dir.0.as_os_str().encode_wide().chain([0]).collect();
+    let now = std::time::SystemTime::now();
+    for i in 0..73 {
+        // Interleave old and new files in name order and creation order.
+        let age = (i * 17) % 73 + 1;
+        let file = fs::File::create(dir.0.join(format!("Plex-日志-{i:02}.log"))).unwrap();
+        file.set_modified(now - Duration::from_secs(age * 60)).unwrap();
+    }
+    fs::create_dir(dir.0.join("Plex-folder.log")).unwrap();
+    fs::write(dir.0.join("other.log"), "unrelated").unwrap();
+    unsafe {
+        assert_eq!(files_prune(name.as_ptr(), w!("Plex-*.log"), INSTALLER_LOGS_KEPT, 0), 70);
+        assert_eq!(files_prune(name.as_ptr(), w!("Plex-*.log"), INSTALLER_LOGS_KEPT, 0), 0);
+    }
+    assert!(dir.0.join("Plex-folder.log").is_dir());
+    assert!(dir.0.join("other.log").is_file());
+    for i in 0..73 {
+        assert_eq!(dir.0.join(format!("Plex-日志-{i:02}.log")).exists(), (i * 17) % 73 < 3);
     }
 }
 

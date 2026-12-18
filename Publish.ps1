@@ -48,11 +48,13 @@ try {
                        'kernel32.lib', 'shell32.lib', 'advapi32.lib', 'user32.lib', 'ole32.lib', 'oleaut32.lib',
                        'gdi32.lib', 'dwmapi.lib', 'comctl32.lib', 'gdiplus.lib', 'uxtheme.lib', 'ntdll.lib',
                        'userenv.lib')
+        # Use the app's heap settings in both test programs without requesting elevation.
+        $manifest = Join-Path $PSScriptRoot 'src\app.dev.manifest'
         Push-Location -LiteralPath $buildDir
         try {
             foreach ($name in 'tests', 'benchmark') {
                 $source = Join-Path $PSScriptRoot "Tests\$name.c"
-                cl.exe @flags $source @libraries /link /OPT:REF /OPT:ICF /INCREMENTAL:NO
+                cl.exe @flags $source @libraries /link /OPT:REF /OPT:ICF /INCREMENTAL:NO /MANIFEST:EMBED "/MANIFESTINPUT:$manifest"
                 if ($LASTEXITCODE -ne 0) { throw "Could not link $name against the Rust library." }
             }
             & (Join-Path $buildDir 'tests.exe')

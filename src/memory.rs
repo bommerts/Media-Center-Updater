@@ -13,11 +13,17 @@ unsafe fn oom() -> ! {
 #[inline]
 unsafe fn allocate<T>(bytes: usize, flags: u32) -> *mut T {
     debug_assert!(core::mem::align_of::<T>() <= 16);
+    heap_alloc(bytes, flags).cast()
+}
+
+// Share the Windows calls across all pointer types.
+#[inline(never)]
+unsafe fn heap_alloc(bytes: usize, flags: u32) -> *mut void {
     let p = HeapAlloc(GetProcessHeap(), flags, bytes.max(1));
     if p.is_null() {
         oom()
     }
-    p.cast()
+    p
 }
 
 #[inline]
@@ -42,8 +48,13 @@ pub(crate) unsafe fn xrealloc<T>(p: *mut T, bytes: usize) -> *mut T {
 
 #[inline]
 pub(crate) unsafe fn release<T>(p: *mut T) {
+    heap_free(p.cast());
+}
+
+#[inline(never)]
+unsafe fn heap_free(p: *mut void) {
     if !p.is_null() {
-        HeapFree(GetProcessHeap(), 0, p.cast());
+        HeapFree(GetProcessHeap(), 0, p);
     }
 }
 
@@ -94,12 +105,16 @@ pub(crate) unsafe fn set_bytes<T>(dst: *mut T, value: i32, bytes: usize) {
     }
 }
 
+#[inline]
+pub(crate) unsafe fn erase<T>(dst: *mut T, bytes: usize) {
+    erase_bytes(dst.cast(), bytes);
+}
+
 // Use volatile writes even when the buffer is about to go out of scope.
 // Windows x64 guarantees SSE2. A scalar prefix and tail keep vector writes
 // aligned and strictly inside the caller's allocation.
 #[inline(never)]
-pub(crate) unsafe fn erase<T>(dst: *mut T, bytes: usize) {
-    let mut p = dst.cast::<u8>();
+unsafe fn erase_bytes(mut p: *mut u8, bytes: usize) {
     let end = p.add(bytes);
     while p != end && !p.cast::<__m128i>().is_aligned() {
         p.write_volatile(0);
@@ -122,16 +137,6 @@ impl<const N: usize> Drop for Secret<N> {
         // SAFETY: this is the whole buffer, exclusively owned until drop returns.
         unsafe { erase(self.0.as_mut_ptr(), size_of::<[u16; N]>()) }
     }
-}
-
-#[inline]
-pub(crate) unsafe fn compare_bytes<T, U>(a: *const T, b: *const U, len: usize) -> i32 {
-    if len == 0 {
-        return 0;
-    }
-    let left = core::slice::from_raw_parts(a.cast::<u8>(), len);
-    let right = core::slice::from_raw_parts(b.cast::<u8>(), len);
-    left.cmp(right) as i32
 }
 
 #[inline]

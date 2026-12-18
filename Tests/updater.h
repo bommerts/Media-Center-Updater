@@ -202,11 +202,6 @@ typedef struct Coordinator
   volatile LONG busy;
   bool parallel_checks;
 } Coordinator;
-typedef struct RunSnapshot
-{
-  ProgramSettings programs[APP_COUNT];
-  int count;
-} RunSnapshot;
 typedef enum
 {
   SCHEDULE_NOT_DUE,
@@ -253,6 +248,7 @@ typedef enum
   HTTP_E_NETWORK,
   HTTP_E_FILE
 } HttpStatus;
+/* On success initialize every response field, including the full location buffer. */
 typedef HttpStatus (*HttpSendFn)(void *context, const HttpRequest *request, HttpResponse *response);
 typedef enum
 {

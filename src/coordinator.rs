@@ -116,21 +116,35 @@ unsafe fn notify_busy(coordinator: *mut Coordinator, busy: bool) {
     }
 }
 
-pub(crate) unsafe fn coordinator_begin(coordinator: *mut Coordinator, snapshot: *mut RunSnapshot) -> bool {
+// One private copy per monitored program. The worker may outlive changes
+// in Settings. All child checks finish before the snapshot is dropped.
+pub(crate) struct RunSnapshot {
+    programs: *mut ProgramSettings,
+    count: usize,
+}
+
+impl Drop for RunSnapshot {
+    fn drop(&mut self) {
+        unsafe {
+            erase(self.programs, self.count * size_of::<ProgramSettings>());
+            release(self.programs);
+        }
+    }
+}
+
+pub(crate) unsafe fn coordinator_begin(coordinator: *mut Coordinator) -> Option<RunSnapshot> {
     if atomic_compare_exchange(&raw mut (*coordinator).busy, 1, 0) != 0 {
-        return false;
+        return None;
     }
     notify_busy(coordinator, true);
     let settings = &*(*coordinator).settings;
-    let mut count = 0;
-    for program in settings.programs.iter().take(settings.program_count as usize) {
-        if program.enabled {
-            (*snapshot).programs[count] = *program;
-            count += 1;
-        }
+    let active = settings.programs.iter().take(settings.program_count as usize).filter(|p| p.enabled);
+    let count = active.clone().count();
+    let programs = xmalloc::<ProgramSettings>(count * size_of::<ProgramSettings>());
+    for (i, program) in active.enumerate() {
+        programs.add(i).write(*program);
     }
-    (*snapshot).count = count as i32;
-    true
+    Some(RunSnapshot { programs, count })
 }
 
 #[repr(C)]
@@ -157,15 +171,15 @@ unsafe extern "system" fn check_worker(_instance: isize, context: *mut void, _wo
     (*job).status = check_one((*job).provider, (*job).program, &raw mut (*job).result);
 }
 
-unsafe fn queue_checks(coordinator: *const Coordinator, snapshot: *const RunSnapshot) -> *mut CheckJob {
-    if !(*coordinator).parallel_checks || ((*snapshot).count <= 1) {
+unsafe fn queue_checks(coordinator: *const Coordinator, programs: &[ProgramSettings]) -> *mut CheckJob {
+    if !(*coordinator).parallel_checks || programs.len() <= 1 {
         return null_mut();
     }
-    let jobs: *mut CheckJob = xalloc::<CheckJob>(((*snapshot).count - 1) as usize * size_of::<CheckJob>());
-    for i in 1..(*snapshot).count {
-        let job: *mut CheckJob = jobs.add((i - 1) as usize);
+    let jobs = xalloc::<CheckJob>((programs.len() - 1) * size_of::<CheckJob>());
+    for (i, program) in programs[1..].iter().enumerate() {
+        let job = jobs.add(i);
         (*job).provider = &raw const (*coordinator).provider;
-        (*job).program = &raw const (*snapshot).programs[i as usize];
+        (*job).program = program;
         (*job).work = CreateThreadpoolWork(Some(check_worker), job.cast::<void>(), null());
         if (*job).work != 0 {
             SubmitThreadpoolWork((*job).work);
@@ -176,9 +190,10 @@ unsafe fn queue_checks(coordinator: *const Coordinator, snapshot: *const RunSnap
 
 pub(crate) unsafe fn coordinator_execute(
     coordinator: *mut Coordinator,
-    snapshot: *const RunSnapshot,
+    snapshot: RunSnapshot,
     install_updates: bool,
 ) -> i32 {
+    let programs = core::slice::from_raw_parts(snapshot.programs, snapshot.count);
     let mut updated: i32 = 0;
     let mut available: i32 = 0;
     let mut needs_attention: i32 = 0;
@@ -187,7 +202,7 @@ pub(crate) unsafe fn coordinator_execute(
     let result: *mut UpdateResult = xalloc::<UpdateResult>(size_of::<UpdateResult>());
     let shown: *mut UpdateResult = xalloc::<UpdateResult>(size_of::<UpdateResult>());
     'work: {
-        if (*snapshot).count == 0 {
+        if programs.is_empty() {
             notify_summary(coordinator, w!("Turn on monitoring for at least one program."), true);
             break 'work;
         }
@@ -202,16 +217,14 @@ pub(crate) unsafe fn coordinator_execute(
             false,
         );
         // An earlier install can invalidate a later check. Always check and install serially.
-        let jobs: *mut CheckJob = if install_updates { null_mut() } else { queue_checks(coordinator, snapshot) };
-        for i in 0..(*snapshot).count {
-            let program: *const ProgramSettings = &raw const (*snapshot).programs[i as usize];
-            let name: *const u16 = app_name((*program).id);
+        let jobs: *mut CheckJob = if install_updates { null_mut() } else { queue_checks(coordinator, programs) };
+        for (i, program) in programs.iter().enumerate() {
+            let name: *const u16 = app_name(program.id);
             wide_format(text.as_mut_ptr(), MSGN, &[Text(w!("Checking ")), Text(name), Text(w!("..."))]);
             notify_summary(coordinator, text.as_ptr(), false);
-            result_set(shown, (*program).id, STATE_CHECKING, w!(""), w!(""), w!("Checking for updates..."));
+            result_set(shown, program.id, STATE_CHECKING, w!(""), w!(""), w!("Checking for updates..."));
             notify_result(coordinator, shown);
-            let job: *mut CheckJob =
-                if !jobs.is_null() && (i != 0) { jobs.add((i - 1) as usize) } else { null_mut() };
+            let job: *mut CheckJob = if !jobs.is_null() && (i != 0) { jobs.add(i - 1) } else { null_mut() };
             let mut status: i32;
             if !job.is_null() && ((*job).work != 0) {
                 WaitForThreadpoolWorkCallbacks((*job).work, FALSE);
@@ -234,8 +247,8 @@ pub(crate) unsafe fn coordinator_execute(
                 if (*result).state == STATE_UPDATE_AVAILABLE {
                     let mut usage: UsageResult = UsageResult { state: USAGE_IDLE, message: [0; MSGN] };
                     if install_updates
-                        && (*program).auto_install
-                        && (*program).wait_while_in_use
+                        && program.auto_install
+                        && program.wait_while_in_use
                         && !(*coordinator).provider.check_usage.is_some_and(|check| {
                             check(
                                 (*coordinator).provider.context,
@@ -290,15 +303,15 @@ pub(crate) unsafe fn coordinator_execute(
                         } else {
                             needs_attention += 1;
                         }
-                    } else if install_updates && (*program).auto_install {
+                    } else if install_updates && program.auto_install {
                         wide_format(text.as_mut_ptr(), MSGN, &[Text(w!("Updating ")), Text(name), Text(w!("..."))]);
                         notify_summary(coordinator, text.as_ptr(), false);
                         *shown = *result;
                         (*shown).state = STATE_INSTALLING;
-                        str_copy(
+                        write_message(
                             (&raw mut (*shown).message).cast::<u16>(),
                             MSGN,
-                            w!("Installing update. Keep the updater running."),
+                            "Installing update. Keep the updater running.",
                         );
                         notify_result(coordinator, shown);
                         // Do not cancel or terminate a running installer just because the user hides the window.
@@ -342,7 +355,7 @@ pub(crate) unsafe fn coordinator_execute(
                 } else {
                     w!("The operation failed. Check the connection and program settings, then try again.")
                 };
-                result_set(shown, (*program).id, STATE_ERROR, w!(""), w!(""), message);
+                result_set(shown, program.id, STATE_ERROR, w!(""), w!(""), message);
                 notify_result(coordinator, shown);
                 write_activity(coordinator, name, message, true);
                 needs_attention += 1;
@@ -372,6 +385,7 @@ pub(crate) unsafe fn coordinator_execute(
     }
     release(result);
     release(shown);
+    drop(snapshot);
     atomic_set(&raw mut (*coordinator).busy, 0);
     notify_busy(coordinator, false);
     waiting
@@ -380,15 +394,8 @@ pub(crate) unsafe fn coordinator_execute(
 #[cfg(feature = "harness")]
 #[no_mangle]
 pub(crate) unsafe extern "system" fn coordinator_run(coordinator: *mut Coordinator, install_updates: bool) -> i32 {
-    let snapshot: *mut RunSnapshot = xalloc::<RunSnapshot>(size_of::<RunSnapshot>());
-    let waiting: i32 = if coordinator_begin(coordinator, snapshot) {
-        coordinator_execute(coordinator, snapshot, install_updates)
-    } else {
-        0
-    };
-    erase(snapshot, size_of::<RunSnapshot>());
-    release(snapshot);
-    waiting
+    let Some(snapshot) = coordinator_begin(coordinator) else { return 0 };
+    coordinator_execute(coordinator, snapshot, install_updates)
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]

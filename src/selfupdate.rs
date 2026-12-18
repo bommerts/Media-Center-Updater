@@ -9,34 +9,9 @@ pub(crate) unsafe extern "system" fn self_update_may_install(
     !app_is_development() && (!automatic || ((*settings).app_update_check && (*settings).app_update_install))
 }
 
-unsafe fn is_hex64(mut text: *const u16) -> bool {
-    if wide_len(text) != 64 {
-        return false;
-    }
-    while *text != 0 {
-        if !((((*text >= b'0' as u16) && (*text <= b'9' as u16))
-            || ((*text >= b'a' as u16) && (*text <= b'f' as u16)))
-            || ((*text >= b'A' as u16) && (*text <= b'F' as u16)))
-        {
-            return false;
-        }
-        text = text.add(1);
-    }
-    true
-}
-
 #[cfg_attr(feature = "harness", no_mangle)]
 pub(crate) unsafe extern "system" fn self_update_is_allowed_download(text: *const u16) -> bool {
-    let url: *mut Url = xmalloc::<Url>(size_of::<Url>());
-    let ok: bool = (((((url_parse(text, url)
-        && (wide_cmp((&raw const (*url).scheme).cast::<u16>(), w!("https")) == 0))
-        && ((*url).userinfo[0] == 0))
-        && str_istarts(text, DOWNLOAD_PREFIX))
-        && str_iends((&raw const (*url).path).cast::<u16>(), w!("-Setup.exe")))
-        && wide_contains((&raw const (*url).path).cast::<u16>(), w!("/.")).is_null())
-        && wide_find((&raw const (*url).path).cast::<u16>(), b'%' as u16).is_null();
-    release(url);
-    ok
+    installer_address(text, DOWNLOAD_PREFIX, w!("-Setup.exe")) == Some(true)
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]
@@ -52,18 +27,18 @@ pub(crate) unsafe extern "system" fn self_update_parse_release(
     let mut tag: [u16; VERN] = [0; VERN];
     let mut expected: [u16; VERN + 64] = [0; VERN + 64];
     if !version_parse(current_version, &raw mut current) {
-        return fail(error, error_cap, &[Text(w!("This app's own version could not be read."))]);
+        return fail(error, error_cap, "This app's own version could not be read.");
     }
     let prerelease: *const JsonValue = json_get(release, w!("prerelease"));
     let draft: *const JsonValue = json_get(release, w!("draft"));
     if ((prerelease.is_null() || ((*prerelease).kind != JSON_FALSE)) || draft.is_null())
         || ((*draft).kind != JSON_FALSE)
     {
-        return fail(error, error_cap, &[Text(w!("GitHub did not return a stable release."))]);
+        return fail(error, error_cap, "GitHub did not return a stable release.");
     }
     let name: *const u16 = json_string(release, w!("tag_name"));
     if wide_len_bounded(name, VERN) == VERN {
-        return fail(error, error_cap, &[Text(w!("The latest release has a version that could not be compared."))]);
+        return fail(error, error_cap, "The latest release has a version that could not be compared.");
     }
     str_copy(tag.as_mut_ptr(), VERN, name);
     str_trim(tag.as_mut_ptr());
@@ -72,7 +47,7 @@ pub(crate) unsafe extern "system" fn self_update_parse_release(
         version = version.add(1);
     }
     if !version_parse(version, &raw mut latest) {
-        return fail(error, error_cap, &[Text(w!("The latest release has a version that could not be compared."))]);
+        return fail(error, error_cap, "The latest release has a version that could not be compared.");
     }
     if version_compare(&raw mut latest, &raw mut current) <= 0 {
         return SELF_UPDATE_CURRENT;
@@ -84,7 +59,7 @@ pub(crate) unsafe extern "system" fn self_update_parse_release(
     );
     let assets: *const JsonValue = json_get(release, w!("assets"));
     if assets.is_null() || ((*assets).kind != JSON_ARRAY) {
-        return fail(error, error_cap, &[Text(w!("The latest release has no setup program."))]);
+        return fail(error, error_cap, "The latest release has no setup program.");
     }
     {
         let mut asset: *const JsonValue = (*assets).first;
@@ -95,21 +70,15 @@ pub(crate) unsafe extern "system" fn self_update_parse_release(
             }
             let digest: *const u16 = json_string(asset, w!("digest"));
             let url: *const u16 = json_string(asset, w!("browser_download_url"));
-            if (wide_cmp_n(digest, w!("sha256:"), 7) != 0) || !is_hex64(digest.add(7)) {
+            if (wide_cmp_n(digest, w!("sha256:"), 7) != 0) || !is_hex(digest.add(7), 64) {
                 return fail(
                     error,
                     error_cap,
-                    &[Text(w!(
-                        "The release did not include a SHA-256 checksum, so it cannot be installed automatically."
-                    ))],
+                    "The release did not include a SHA-256 checksum, so it cannot be installed automatically.",
                 );
             }
             if (wide_len_bounded(url, URLN) == URLN) || !self_update_is_allowed_download(url) {
-                return fail(
-                    error,
-                    error_cap,
-                    &[Text(w!("The release's setup program has an unexpected download address."))],
-                );
+                return fail(error, error_cap, "The release's setup program has an unexpected download address.");
             }
             set_bytes(info, 0, size_of::<SelfUpdateInfo>());
             str_copy((&raw mut (*info).version).cast::<u16>(), VERN, version);
@@ -119,7 +88,7 @@ pub(crate) unsafe extern "system" fn self_update_parse_release(
             return SELF_UPDATE_FOUND;
         }
     }
-    fail(
+    fail_fmt(
         error,
         error_cap,
         &[
@@ -156,11 +125,15 @@ pub(crate) unsafe extern "system" fn self_update_check(
     request.timeout_ms = 60000;
     let status: i32 = send.unwrap_or(http_send)(send_context, &raw mut request, &raw mut response);
     if status != HTTP_OK {
-        return fail(error, error_cap, &[Text(transport_problem(status, w!("GitHub did not respond in time.")))]);
+        return fail_fmt(
+            error,
+            error_cap,
+            &[Text(transport_problem(status, w!("GitHub did not respond in time.")))],
+        );
     }
     let result: i32;
     if (response.status < 200) || (response.status >= 300) {
-        result = fail(
+        result = fail_fmt(
             error,
             error_cap,
             &[
@@ -174,7 +147,7 @@ pub(crate) unsafe extern "system" fn self_update_check(
         result = if !release.is_null() {
             self_update_parse_release((*release).root, current_version, info, error, error_cap)
         } else {
-            fail(error, error_cap, &[Text(w!("GitHub's answer could not be read."))])
+            fail(error, error_cap, "GitHub's answer could not be read.")
         };
         json_free(release);
     }
@@ -199,7 +172,7 @@ pub(crate) unsafe extern "system" fn self_update_download(
     let mut hash: [u16; 80] = [0; 80];
     path_join(folder.as_mut_ptr(), PATHN, data_directory, w!("AppUpdates"));
     if !dir_create(folder.as_ptr()) {
-        str_copy(error, error_cap, w!("The download folder could not be created."));
+        write_message(error, error_cap, "The download folder could not be created.");
         return false;
     }
     // Only keep the setup program for this attempt.
@@ -235,15 +208,15 @@ pub(crate) unsafe extern "system" fn self_update_download(
             let status: i32 = send.unwrap_or(http_send)(send_context, &raw mut request, &raw mut response);
             finished = true;
             if status == HTTP_E_TOO_LARGE {
-                str_copy(error, error_cap, w!("The setup program is larger than expected."));
+                write_message(error, error_cap, "The setup program is larger than expected.");
             } else if status == HTTP_E_FILE {
-                str_copy(error, error_cap, w!("The setup program could not be saved."));
+                write_message(error, error_cap, "The setup program could not be saved.");
             } else if status != HTTP_OK {
                 str_copy(error, error_cap, transport_problem(status, w!("The download took too long.")));
             } else if (response.status >= 300) && (response.status < 400) {
                 // GitHub serves release files from its own content host.
                 if response.location[0] == 0 {
-                    str_copy(error, error_cap, w!("The download redirect had no destination."));
+                    write_message(error, error_cap, "The download redirect had no destination.");
                 } else if ((((!url_parse(address, current)
                     || !url_resolve(current, (&raw const response.location).cast::<u16>(), next))
                     || (wide_cmp((&raw const (*next).scheme).cast::<u16>(), w!("https")) != 0))
@@ -251,7 +224,7 @@ pub(crate) unsafe extern "system" fn self_update_download(
                     || !str_iends((&raw const (*next).host).cast::<u16>(), w!(".githubusercontent.com")))
                     || (url_format(next, address, URLN) == 0)
                 {
-                    str_copy(error, error_cap, w!("GitHub redirected the download to an unexpected address."));
+                    write_message(error, error_cap, "GitHub redirected the download to an unexpected address.");
                 } else {
                     finished = false;
                 }
@@ -272,21 +245,21 @@ pub(crate) unsafe extern "system" fn self_update_download(
         }
     }
     if !finished {
-        str_copy(error, error_cap, w!("The download redirected too many times."));
+        write_message(error, error_cap, "The download redirected too many times.");
     }
     release(address);
     release(current);
     release(next);
     if ok && !file_hash(path.as_ptr(), HASH_SHA256, hash.as_mut_ptr(), 80) {
         ok = false;
-        str_copy(error, error_cap, w!("The downloaded setup program could not be read."));
+        write_message(error, error_cap, "The downloaded setup program could not be read.");
     }
     if ok && !str_ieq(hash.as_ptr(), (&raw const (*info).sha256).cast::<u16>()) {
         ok = false;
-        str_copy(
+        write_message(
             error,
             error_cap,
-            w!("The downloaded setup program did not match the release checksum. It was not run."),
+            "The downloaded setup program did not match the release checksum. It was not run.",
         );
     }
     if ok {
@@ -325,11 +298,11 @@ pub(crate) unsafe extern "system" fn self_update_prepare(
     cap: usize,
 ) -> bool {
     if app_is_development() {
-        str_copy(error, cap, w!("Development copies cannot install updates."));
+        write_message(error, cap, "Development copies cannot install updates.");
         return false;
     }
-    if (!is_hex64(sha256) || (wide_len_bounded(path, PATHN) == PATHN)) || !path_is_absolute(path) {
-        str_copy(error, cap, w!("Invalid setup path or checksum."));
+    if (!is_hex(sha256, 64) || (wide_len_bounded(path, PATHN) == PATHN)) || !path_is_absolute(path) {
+        write_message(error, cap, "Invalid setup path or checksum.");
         return false;
     }
     if !SETUP.lock.is_null() || {
@@ -338,7 +311,7 @@ pub(crate) unsafe extern "system" fn self_update_prepare(
     }
     .is_null()
     {
-        str_copy(error, cap, w!("Another installation may still be running. Try again later."));
+        write_message(error, cap, "Another installation may still be running. Try again later.");
         return false;
     }
     let mut actual: [u16; 65] = [0; 65];
@@ -352,7 +325,7 @@ pub(crate) unsafe extern "system" fn self_update_prepare(
         }
         CloseHandle(SETUP.lock);
         SETUP.lock = null_mut();
-        str_copy(error, cap, w!("The setup program could not be verified again. It was not run."));
+        write_message(error, cap, "The setup program could not be verified again. It was not run.");
         return false;
     }
     str_copy((&raw mut SETUP.path).cast::<u16>(), PATHN, path);

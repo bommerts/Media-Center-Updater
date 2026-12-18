@@ -13,6 +13,7 @@ struct Parser {
     nodes: i32,
     remaining: usize,
     text: StrBuf,
+    owns_input: bool,
 }
 
 impl Parser {
@@ -29,11 +30,10 @@ fn is_space(ch: u16) -> bool {
     matches!(ch, 9 | 10 | 13 | 32)
 }
 
-unsafe fn is_name_char(ch: u16) -> bool {
-    if ((((ch as i32 | 32) - b'a' as i32) as u32) < 26) || (((ch as i32 - b'0' as i32) as u32) < 10) {
-        return true;
-    }
-    ((ch != 0) && !is_space(ch)) && wide_find(w!("<>/=\"'&?!"), ch).is_null()
+#[inline]
+fn is_name_char(ch: u16) -> bool {
+    // Whitespace and XML delimiters end a name. Non-ASCII names are allowed.
+    !matches!(ch, 0 | 9 | 10 | 13 | 32 | 33 | 34 | 38 | 39 | 47 | 60 | 61 | 62 | 63)
 }
 
 unsafe fn skip_space(parser: *mut Parser) {
@@ -149,37 +149,27 @@ unsafe fn decode_reference(parser: *mut Parser, out: *mut StrBuf) -> bool {
 }
 
 unsafe fn parse_element(parser: *mut Parser) -> *mut XmlNode {
-    if ((*(*parser).p != b'<' as u16)
-        || ({
-            (*parser).depth += 1;
-            (*parser).depth
-        } > 64))
-        || ({
-            (*parser).nodes += 1;
-            (*parser).nodes
-        } > MAX_NODES)
-    {
+    if *(*parser).p != b'<' as u16 || (*parser).depth >= 64 || (*parser).nodes >= MAX_NODES {
         return null_mut();
     }
-    let name: *const u16 = {
-        (*parser).p = (*parser).p.add(1);
-        (*parser).p
-    };
-    while is_name_char(*(*parser).p) {
-        (*parser).p = (*parser).p.add(1);
+    (*parser).depth += 1;
+    (*parser).nodes += 1;
+    let name = (*parser).p.add(1);
+    let mut end = name;
+    let mut local = name;
+    while is_name_char(*end) {
+        if *end == b':' as u16 && local == name {
+            local = end.add(1);
+        }
+        end = end.add(1);
     }
-    let name_length: usize = (*parser).p.offset_from(name) as usize;
-    if name_length == 0 {
+    if end == name {
         return null_mut();
     }
-    let node: *mut XmlNode = arena_alloc((*parser).arena, size_of::<XmlNode>()).cast::<XmlNode>();
-    set_bytes(node, 0, size_of::<XmlNode>());
-    let colon: *const u16 = wide_search(name, b':' as u16, name_length);
-    (*node).name = if !colon.is_null() {
-        arena_text((*parser).arena, colon.add(1), name_length - colon.add(1).offset_from(name) as usize)
-    } else {
-        arena_text((*parser).arena, name, name_length)
-    };
+    let name_length = end.offset_from_unsigned(name);
+    (*parser).p = end;
+    let node = arena_alloc((*parser).arena, size_of::<XmlNode>()).cast::<XmlNode>();
+    node.write_bytes(0, 1);
     // Attributes. Only a default namespace declaration is kept.
     loop {
         let spaced: bool = is_space(*(*parser).p);
@@ -254,7 +244,17 @@ unsafe fn parse_element(parser: *mut Parser) -> *mut XmlNode {
             }
         }
     }
-    if *(*parser).p == b'/' as u16 {
+    // The byte decoder owns a writable, arena-backed buffer. The separator
+    // after this name is no longer needed once the attributes have been read.
+    // A caller's UTF-16 document is read-only and may go away after parsing.
+    let empty = *(*parser).p == b'/' as u16;
+    (*node).name = if (*parser).owns_input {
+        end.cast_mut().write(0);
+        local
+    } else {
+        arena_text((*parser).arena, local, end.offset_from_unsigned(local))
+    };
+    if empty {
         if *(*parser).p.add(1) != b'>' as u16 {
             return null_mut();
         }
@@ -266,7 +266,9 @@ unsafe fn parse_element(parser: *mut Parser) -> *mut XmlNode {
     (*parser).p = (*parser).p.add(1);
     // Append each run once. A parent's range already includes its children's
     // text, including CDATA and decoded references.
-    let start: usize = (*parser).text.len;
+    let start = (*parser).text.len;
+    let content = (*parser).p;
+    let closing;
     let mut tail: *mut *mut XmlNode = &raw mut (*node).first;
     loop {
         if (*(*parser).p == 0) || (((*parser).text.len - start) > (*parser).remaining) {
@@ -287,6 +289,7 @@ unsafe fn parse_element(parser: *mut Parser) -> *mut XmlNode {
             continue;
         }
         if *(*parser).p.add(1) == b'/' as u16 {
+            closing = (*parser).p;
             (*parser).p = (*parser).p.add(2);
             if wide_cmp_n((*parser).p, name, name_length) != 0 {
                 return null_mut();
@@ -324,8 +327,16 @@ unsafe fn parse_element(parser: *mut Parser) -> *mut XmlNode {
     // Bound all copies together, even with many nested parent elements.
     let length: usize = (*parser).text.len - start;
     (*parser).remaining -= length;
-    (*node).text =
-        if length != 0 { arena_text((*parser).arena, (*parser).text.p.add(start), length) } else { w!("") };
+    // A plain text leaf needs no second copy. References and markup always
+    // consume more UTF-16 units than the text they contribute.
+    (*node).text = if length == 0 {
+        w!("")
+    } else if (*parser).owns_input && closing.offset_from_unsigned(content) == length {
+        closing.cast_mut().write(0);
+        content
+    } else {
+        arena_text((*parser).arena, (*parser).text.p.add(start), length)
+    };
     (*parser).depth -= 1;
     node
 }
@@ -379,6 +390,7 @@ unsafe fn parse_document(bytes: *const u8, mut text: *const u16, length: usize) 
         depth: 0,
         nodes: 0,
         remaining: MAX_TEXT as usize,
+        owns_input: !bytes.is_null(),
         ..zeroed()
     };
     let mut ok: bool = true;

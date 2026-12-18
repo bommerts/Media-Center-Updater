@@ -16,7 +16,7 @@ pub(crate) unsafe fn wide_len(s: *const u16) -> usize {
     p.offset_from_unsigned(s)
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn wide_len_bounded(s: *const u16, cap: usize) -> usize {
     for i in 0..cap {
         if *s.add(i) == 0 {
@@ -26,7 +26,7 @@ pub(crate) unsafe fn wide_len_bounded(s: *const u16, cap: usize) -> usize {
     cap
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn byte_len(s: *const u8) -> usize {
     let mut p = s;
     while *p != 0 {
@@ -35,7 +35,7 @@ pub(crate) unsafe fn byte_len(s: *const u8) -> usize {
     p.offset_from_unsigned(s)
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn wide_cmp(mut a: *const u16, mut b: *const u16) -> i32 {
     while *a == *b && *a != 0 {
         a = a.add(1);
@@ -77,14 +77,6 @@ pub(crate) unsafe fn wide_find_last(mut s: *const u16, ch: u16) -> *mut u16 {
         }
         s = s.add(1);
     }
-}
-pub(crate) unsafe fn wide_search(s: *const u16, ch: u16, len: usize) -> *mut u16 {
-    for i in 0..len {
-        if *s.add(i) == ch {
-            return s.add(i).cast_mut();
-        }
-    }
-    null_mut()
 }
 pub(crate) unsafe fn wide_fill(s: *mut u16, ch: u16, len: usize) {
     core::slice::from_raw_parts_mut(s, len).fill(ch);
@@ -248,7 +240,7 @@ pub(crate) unsafe fn sb_format(sb: *mut StrBuf, parts: &[Piece]) {
     }
 }
 #[inline(never)]
-pub(crate) unsafe fn report_error(err: *mut Err, kind: i32, parts: &[Piece]) -> bool {
+pub(crate) unsafe fn report_error_fmt(err: *mut Err, kind: i32, parts: &[Piece]) -> bool {
     if !err.is_null() {
         (*err).kind = kind;
         wide_format((&raw mut (*err).msg).cast(), MSGN, parts);
@@ -256,18 +248,66 @@ pub(crate) unsafe fn report_error(err: *mut Err, kind: i32, parts: &[Piece]) -> 
     false
 }
 #[inline(never)]
-pub(crate) unsafe fn missing(out: *mut KeyDiscovery, parts: &[Piece]) {
+pub(crate) unsafe fn missing_fmt(out: *mut KeyDiscovery, parts: &[Piece]) {
     (*out).found = false;
     (*out).api_key[0] = 0;
     wide_format((&raw mut (*out).message).cast(), MSGN, parts);
 }
 #[inline(never)]
-pub(crate) unsafe fn fail(dst: *mut u16, cap: usize, parts: &[Piece]) -> i32 {
+pub(crate) unsafe fn fail_fmt(dst: *mut u16, cap: usize, parts: &[Piece]) -> i32 {
     wide_format(dst, cap, parts);
     SELF_UPDATE_FAILED
 }
 #[inline(never)]
-pub(crate) unsafe fn usage_set(out: *mut UsageResult, state: i32, parts: &[Piece]) {
+pub(crate) unsafe fn usage_set_fmt(out: *mut UsageResult, state: i32, parts: &[Piece]) {
     (*out).state = state;
     wide_format((&raw mut (*out).message).cast(), MSGN, parts);
+}
+
+// Keep static messages in the source encoding until they reach a Windows
+// control or an output buffer. Only messages with substitutions need Piece.
+#[inline(never)]
+pub(crate) unsafe fn write_message(dst: *mut u16, cap: usize, text: &str) {
+    if cap == 0 {
+        return;
+    }
+    // A UTF-8 byte always takes at most one UTF-16 unit. Reuse the
+    // vectorized conversion when even the largest result fits.
+    if text.len() < cap && decode_utf8_strict(text.as_ptr(), text.len(), dst) != 0 {
+        return;
+    }
+    let mut end = dst;
+    for unit in text.encode_utf16().take(cap - 1) {
+        end.write(unit);
+        end = end.add(1);
+    }
+    end.write(0);
+}
+
+#[inline(never)]
+pub(crate) unsafe fn report_error(err: *mut Err, kind: i32, text: &str) -> bool {
+    if !err.is_null() {
+        (*err).kind = kind;
+        write_message((*err).msg.as_mut_ptr(), MSGN, text);
+    }
+    false
+}
+
+#[inline(never)]
+pub(crate) unsafe fn missing(out: *mut KeyDiscovery, text: &str) {
+    (*out).found = false;
+    (*out).api_key[0] = 0;
+    write_message((*out).message.as_mut_ptr(), MSGN, text);
+}
+
+#[inline(never)]
+pub(crate) unsafe fn fail(dst: *mut u16, cap: usize, text: &str) -> i32 {
+    write_message(dst, cap, text);
+    SELF_UPDATE_FAILED
+}
+
+#[inline(never)]
+pub(crate) unsafe fn usage_set(out: *mut UsageResult, state: i32, text: &str) {
+    (*out).state = state;
+    write_message((*out).message.as_mut_ptr(), MSGN, text);
 }

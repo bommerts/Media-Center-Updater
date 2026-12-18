@@ -101,6 +101,7 @@ struct Panel {
 struct LayoutBatch {
     panel: *mut Panel,
     origin: POINT,
+    height: i32,
     moves: *mut void,
     failed: bool,
 }
@@ -120,6 +121,7 @@ struct InfoBar {
 struct ProgramRow {
     settings: *mut ProgramSettings,
     editable: bool,
+    text_changed: bool,
     state: i32,
     installed: [u16; VERN],
     available: [u16; VERN],
@@ -276,7 +278,6 @@ struct WindowState {
     pulsarr_description: *mut void,
     pulsarr_setup: InfoBar,
     administrator: InfoBar,
-    elevate: *mut void,
     settings_status: *mut void,
     exit_button: *mut void,
     version_text: *mut void,
@@ -323,6 +324,15 @@ unsafe fn enable(control: *mut void, enabled: bool) {
     }
 }
 
+// SetWindowTextW copies the string before returning.
+#[inline(never)]
+unsafe fn set_message(control: *mut void, value: &str) {
+    let mut buffer = core::mem::MaybeUninit::<[u16; MSGN]>::uninit();
+    let text = buffer.as_mut_ptr().cast();
+    write_message(text, MSGN, value);
+    set_text(control, text);
+}
+
 // Sets a label's text and lays the tab out again only when the text actually changed.
 #[inline(never)]
 unsafe fn set_text(control: *mut void, text: *const u16) {
@@ -349,10 +359,11 @@ unsafe fn format_time(ticks: i64, dst: *mut u16, cap: usize) {
 }
 
 // The worker owns the job on success. Erase any saved keys on failure.
-unsafe fn start_thread(routine: LPTHREAD_START_ROUTINE, job: *mut void, size: usize) -> bool {
-    let thread: *mut void = CreateThread(null(), 0, routine, job, 0, null_mut());
+unsafe fn start_thread<T>(routine: LPTHREAD_START_ROUTINE, job: *mut T) -> bool {
+    let thread: *mut void = CreateThread(null(), 0, routine, job.cast(), 0, null_mut());
     if thread.is_null() {
-        erase(job, size);
+        job.drop_in_place();
+        erase(job, size_of::<T>());
         release(job);
         return false;
     }
@@ -369,16 +380,6 @@ unsafe fn info_set(bar: *mut InfoBar, title: *const u16, message: *const u16, se
     }
     set_text((*bar).title, title);
     set_text((*bar).message, message);
-}
-
-unsafe fn info_open(bar: *mut InfoBar, open: bool) {
-    (*bar).open = open;
-    show((*bar).title, open);
-    show((*bar).message, open);
-    if !(*bar).action.is_null() {
-        show((*bar).action, open);
-    }
-    request_layout((*bar).title);
 }
 
 #[inline(never)]
@@ -458,10 +459,19 @@ unsafe fn state_color(row: *const ProgramRow) -> u32 {
 unsafe fn enable_row(row: *mut ProgramRow) {
     enable((*row).monitor, (*row).editable);
     enable((*row).auto_install, (!app_is_development() && (*(*row).settings).enabled) && (*row).editable);
-    enable((*row).usage, (*row).editable);
 }
 
+// Worker messages may arrive faster than Windows can paint the rows.
+// Keep every model change, but measure and draw only the latest text.
 unsafe fn refresh_row(row: *mut ProgramRow) {
+    if !(*row).text_changed {
+        (*row).text_changed = true;
+        request_layout((*row).state_text);
+    }
+}
+
+unsafe fn update_row_text(row: *mut ProgramRow) {
+    (*row).text_changed = false;
     let mut version: [u16; VERN * 2 + 48] = [0; VERN * 2 + 48];
     wide_format(
         version.as_mut_ptr(),
@@ -473,13 +483,22 @@ unsafe fn refresh_row(row: *mut ProgramRow) {
             Text((&raw const (*row).available).cast::<u16>()),
         ],
     );
-    set_text((*row).state_text, state_label(row));
-    set_text((*row).version, version.as_ptr());
-    set_text((*row).message_text, (&raw const (*row).message).cast::<u16>());
-    enable_row(row);
+    ui_set_text((*row).state_text, state_label(row));
+    ui_set_text((*row).version, version.as_ptr());
+    ui_set_text((*row).message_text, (&raw const (*row).message).cast::<u16>());
 }
 
-unsafe fn apply_result(result: *const UpdateResult) {
+// A queued row needs only the text the window can display. Keep installer
+// URLs and checksums with the worker.
+struct RowUpdate {
+    id: i32,
+    state: i32,
+    installed_version: [u16; VERN],
+    available_version: [u16; VERN],
+    message: [u16; MSGN],
+}
+
+unsafe fn apply_result(result: *const RowUpdate) {
     let row: *mut ProgramRow = &raw mut W.rows[(*result).id as usize];
     (*row).state = (*result).state;
     if !str_blank((&raw const (*result).installed_version).cast::<u16>()) {
@@ -565,7 +584,8 @@ unsafe fn place(panel: *mut Panel, control: *mut void, x: i32, mut y: i32, width
     }
     y -= if !panel.is_null() { (*panel).scroll } else { 0 };
     let combo: bool = height < 0;
-    if GetWindowRect(control, &raw mut current) != 0 {
+    let measured = GetWindowRect(control, &raw mut current) != 0;
+    if measured {
         let actual: i32 = current.bottom - current.top;
         if combo {
             y += (ui_px(32) - actual) / 2;
@@ -581,7 +601,10 @@ unsafe fn place(panel: *mut Panel, control: *mut void, x: i32, mut y: i32, width
     }
     // Avoid copying pixels that overlap another control being moved.
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
-    if !panel.is_null() && (*panel).window != W.panels[W.tab as usize].window {
+    // Positions must remain correct for scrolling and accessibility. A
+    // child outside the viewport before and after a move needs no redraw.
+    let below = !batch.is_null() && measured && y >= (*batch).height && current.top - origin.y >= (*batch).height;
+    if below || (!panel.is_null() && (*panel).window != W.panels[W.tab as usize].window) {
         flags |= SWP_NOREDRAW;
     }
     if batch.is_null() {
@@ -683,6 +706,9 @@ unsafe fn layout_info(panel: *mut Panel, bar: *mut InfoBar, x: i32, y: i32, widt
 }
 
 unsafe fn layout_program(panel: *mut Panel, row: *mut ProgramRow, x: i32, y: i32, width: i32) -> i32 {
+    if (*row).text_changed {
+        update_row_text(row);
+    }
     let pad_x: i32 = ui_px(16);
     let pad_y: i32 = ui_px(13);
     let gap: i32 = ui_px(20);
@@ -1098,8 +1124,8 @@ unsafe fn update_scroll_bar(panel: *mut Panel) {
 
 // Batch sibling moves for this panel only. Nested layouts restore their parent
 // batch. If Windows discards the batch, repeat once using SetWindowPos.
-unsafe fn layout_children(panel: *mut Panel, width: i32, index: i32) {
-    let mut batch: LayoutBatch = LayoutBatch { panel, ..zeroed() };
+unsafe fn layout_children(panel: *mut Panel, width: i32, height: i32, index: i32) {
+    let mut batch: LayoutBatch = LayoutBatch { panel, height, ..zeroed() };
     let previous: *mut LayoutBatch = W.batch;
     W.batch = if ClientToScreen((*panel).window, &raw mut batch.origin) != 0 { &raw mut batch } else { null_mut() };
     loop {
@@ -1129,7 +1155,7 @@ unsafe fn layout_panel(index: i32) {
     (*panel).dirty = false;
     let scroll_before: i32 = (*panel).scroll;
     for _pass in 0..2 {
-        layout_children(panel, client.right, index);
+        layout_children(panel, client.right, client.bottom, index);
         let limit: i32 = maximum((*panel).content_height - client.bottom, 0);
         if (*panel).scroll <= limit {
             break;
@@ -1358,6 +1384,7 @@ unsafe fn paint_panel(panel: *mut Panel) {
         if (((rect.bottom < paint.rcPaint.top) || (rect.top > paint.rcPaint.bottom))
             || (rect.right < paint.rcPaint.left))
             || (rect.left > paint.rcPaint.right)
+            || windows_sys::Win32::Graphics::Gdi::RectVisible(target, &raw const rect) == 0
         {
             continue;
         }
@@ -1680,7 +1707,7 @@ unsafe fn refresh_schedule_text() {
     let mut text: [u16; 200] = [0; 200];
     let mut when: [u16; 120] = [0; 120];
     if !(*W.settings).schedule_enabled {
-        str_copy(text.as_mut_ptr(), 200, w!("Schedule is off. You can check for updates at any time."));
+        write_message(text.as_mut_ptr(), 200, "Schedule is off. You can check for updates at any time.");
     } else if (*W.settings).next_run.has {
         time_format_local(
             (*W.settings).next_run.ticks,
@@ -1692,7 +1719,7 @@ unsafe fn refresh_schedule_text() {
         );
         wide_format(text.as_mut_ptr(), 200, &[Text(w!("Next scheduled check: ")), Text(when.as_ptr())]);
     } else {
-        str_copy(text.as_mut_ptr(), 200, w!("Scheduled checks are enabled."));
+        write_message(text.as_mut_ptr(), 200, "Scheduled checks are enabled.");
     }
 
     set_text(W.schedule_detail, text.as_ptr());
@@ -1702,6 +1729,9 @@ unsafe fn refresh_schedule_text() {
 // The key is only used to ask Pulsarr whether it is busy before an automatic install.
 // A saved key keeps the panel visible so it can be changed or cleared.
 unsafe fn refresh_pulsarr_key_panel() {
+    if W.pulsarr_key.is_null() {
+        return;
+    }
     let pulsarr: *const ProgramSettings = program(APP_PULSARR);
     let visible: bool = (((*pulsarr).enabled && (*pulsarr).auto_install) && (*pulsarr).wait_while_in_use)
         && (W.pulsarr_needs_key || ((*pulsarr).api_key[0] != 0));
@@ -1729,6 +1759,7 @@ unsafe fn refresh_preferences() {
             count += 1;
         }
         refresh_row(&raw mut W.rows[i as usize]);
+        enable_row(&raw mut W.rows[i as usize]);
     }
     wide_format(
         text.as_mut_ptr(),
@@ -1801,7 +1832,7 @@ unsafe fn save_settings(mode: Save) -> bool {
         store_save_if_changed(W.store, settings, error.as_mut_ptr(), MSGN)
     };
     if ok {
-        set_text(W.settings_status, w!("Preferences saved."));
+        set_message(W.settings_status, "Preferences saved.");
     } else {
         wide_format(text.as_mut_ptr(), MSGN, &[Text(w!("Could not save preferences: ")), Text(error.as_ptr())]);
         set_text(W.settings_status, text.as_ptr());
@@ -1838,36 +1869,60 @@ unsafe fn apply_theme() {
     ui_refresh_controls(W.window);
 }
 
-unsafe fn set_busy(is_busy: bool) {
-    let connection_controls: bool = !is_busy && !W.retrieving_keys;
-    let schedule: bool = !is_busy && (*W.settings).schedule_enabled;
-    enable(W.check, connection_controls);
-    enable(W.install, !app_is_development() && connection_controls);
+// Synchronize hidden settings just before showing them. Most checks
+// start and finish on Updates without changing any lasting preference.
+unsafe fn set_settings_busy(is_busy: bool) {
+    let connection_controls = !is_busy && !W.retrieving_keys;
+    let schedule = !is_busy && (*W.settings).schedule_enabled;
     enable(W.schedule_check_now, connection_controls);
-    ui_spinner_set(W.busy_ring, is_busy);
     enable(W.save_connections, connection_controls);
     enable(W.find_keys, connection_controls);
     enable(W.radarr_url, connection_controls);
     enable(W.radarr_key, connection_controls);
     enable(W.sonarr_url, connection_controls);
     enable(W.sonarr_key, connection_controls);
-    enable(W.pulsarr_key, connection_controls);
-    enable(W.find_pulsarr_key, connection_controls);
+    if !W.pulsarr_key.is_null() {
+        enable(W.pulsarr_key, connection_controls);
+        enable(W.find_pulsarr_key, connection_controls);
+    }
     enable(W.schedule_toggle, !is_busy && ((*W.store).load_warning[0] == 0));
     enable_timing(&raw mut W.schedule_timing, schedule);
-    enable(W.elevate, !app_is_development() && connection_controls);
+    if !W.administrator.action.is_null() {
+        enable(W.administrator.action, connection_controls);
+    }
     enable(W.startup, !app_is_development() && connection_controls);
+    for i in 0..APP_COUNT {
+        enable(W.rows[i as usize].usage, !is_busy);
+    }
+    refresh_app_update_controls();
+    InvalidateRect(W.panels[1].window, null(), FALSE);
+}
+
+unsafe fn set_busy(is_busy: bool) {
+    // Make the final text available to accessibility clients before the
+    // next check can start, even if the layout message is still queued.
+    if !is_busy {
+        for i in 0..APP_COUNT {
+            let row = &raw mut W.rows[i as usize];
+            if (*row).text_changed {
+                update_row_text(row);
+            }
+        }
+    }
+    let connection_controls = !is_busy && !W.retrieving_keys;
+    enable(W.check, connection_controls);
+    enable(W.install, !app_is_development() && connection_controls);
+    ui_spinner_set(W.busy_ring, is_busy);
     for i in 0..APP_COUNT {
         W.rows[i as usize].editable = !is_busy;
         enable_row(&raw mut W.rows[i as usize]);
     }
     refresh_schedule_text();
-    refresh_app_update_controls();
-    InvalidateRect(W.panels[1].window, null(), FALSE);
+    if W.tab == 1 {
+        set_settings_busy(is_busy);
+    }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct RunJob {
     snapshot: RunSnapshot,
     install: bool,
@@ -1877,13 +1932,25 @@ struct RunJob {
 unsafe fn post_copy(message: u32, wparam: usize, data: *const void, size: usize) {
     let copy: *mut void = xmalloc(size);
     copy_bytes(copy, data, size);
+    post_owned(message, wparam, copy);
+}
+
+unsafe fn post_owned(message: u32, wparam: usize, copy: *mut void) {
     if PostMessageW(W.window, message, wparam, copy as isize) == 0 {
         release(copy);
     }
 }
 
 unsafe extern "system" fn on_result(_context: *mut void, result: *const UpdateResult) {
-    post_copy(WM_APP_RESULT, 0, result.cast::<void>(), size_of::<UpdateResult>());
+    let update = xmalloc::<RowUpdate>(size_of::<RowUpdate>());
+    update.write(RowUpdate {
+        id: (*result).id,
+        state: (*result).state,
+        installed_version: (*result).installed_version,
+        available_version: (*result).available_version,
+        message: (*result).message,
+    });
+    post_owned(WM_APP_RESULT, 0, update.cast());
 }
 
 unsafe extern "system" fn on_activity(_context: *mut void, entry: *const ActivityEntry) {
@@ -1915,24 +1982,28 @@ unsafe extern "system" fn on_summary(_context: *mut void, summary: *const u16, f
 }
 
 unsafe extern "system" fn run_thread(parameter: *mut void) -> u32 {
-    let job: *mut RunJob = parameter.cast::<RunJob>();
-    let waiting: i32 = coordinator_execute(W.coordinator, &raw mut (*job).snapshot, (*job).install);
-    PostMessageW(W.window, WM_APP_RUN_DONE, waiting as usize, (*job).scheduled as isize);
-    erase(job, size_of::<RunJob>());
-    release(job);
+    let RunJob { snapshot, install, scheduled } = parameter.cast::<RunJob>().read();
+    release(parameter);
+    let waiting = coordinator_execute(W.coordinator, snapshot, install);
+    PostMessageW(W.window, WM_APP_RUN_DONE, waiting as usize, scheduled as isize);
     0
 }
 
+// Check-only runs own their snapshot and may reuse a Windows worker.
+// Tell the pool about network waits. Installers keep their dedicated thread.
+unsafe extern "system" fn check_callback(instance: isize, job: *mut void) {
+    windows_sys::Win32::System::Threading::CallbackMayRunLong(instance);
+    run_thread(job);
+}
+
 unsafe fn start_run(install: bool, scheduled: bool) {
-    let job: *mut RunJob = xalloc::<RunJob>(size_of::<RunJob>());
-    (*job).install = install && !app_is_development();
-    (*job).scheduled = scheduled;
-    if !coordinator_begin(W.coordinator, &raw mut (*job).snapshot) {
-        release(job);
-        return;
-    }
+    use windows_sys::Win32::System::Threading::TrySubmitThreadpoolCallback;
+    let Some(snapshot) = coordinator_begin(W.coordinator) else { return };
+    let job = xmalloc::<RunJob>(size_of::<RunJob>());
+    job.write(RunJob { snapshot, install: install && !app_is_development(), scheduled });
     // The job has its own snapshot. Let I/O overlap the control updates.
-    if start_thread(Some(run_thread), job.cast::<void>(), size_of::<RunJob>()) {
+    let queued = !(*job).install && TrySubmitThreadpoolCallback(Some(check_callback), job.cast(), null()) != 0;
+    if queued || start_thread(Some(run_thread), job) {
         set_busy(true);
     } else {
         atomic_set(&raw mut (*W.coordinator).busy, 0);
@@ -2036,15 +2107,17 @@ unsafe fn refresh_detected_setup(replace_existing_keys: bool) {
     W.retrieving_keys = true;
     set_busy(busy());
     ui_spinner_set(W.key_search_ring, true);
-    set_text(W.key_search_status, w!("Looking in this PC's application settings..."));
+    set_message(W.key_search_status, "Looking in this PC's application settings...");
     let job: *mut DiscoveryJob = xalloc::<DiscoveryJob>(size_of::<DiscoveryJob>());
     (*job).replace = replace_existing_keys;
     get_text(W.radarr_url, (&raw mut (*job).radarr_url).cast::<u16>(), URLN as i32, true);
     get_text(W.sonarr_url, (&raw mut (*job).sonarr_url).cast::<u16>(), URLN as i32, true);
     get_text(W.radarr_key, (&raw mut (*job).radarr_key).cast::<u16>(), KEYN as i32, false);
     get_text(W.sonarr_key, (&raw mut (*job).sonarr_key).cast::<u16>(), KEYN as i32, false);
-    get_text(W.pulsarr_key, (&raw mut (*job).pulsarr_key).cast::<u16>(), KEYN as i32, false);
-    if !start_thread(Some(discovery_thread), job.cast::<void>(), size_of::<DiscoveryJob>()) {
+    if !W.pulsarr_key.is_null() {
+        get_text(W.pulsarr_key, (&raw mut (*job).pulsarr_key).cast::<u16>(), KEYN as i32, false);
+    }
+    if !start_thread(Some(discovery_thread), job) {
         W.retrieving_keys = false;
         ui_spinner_set(W.key_search_ring, false);
         set_busy(busy());
@@ -2053,7 +2126,7 @@ unsafe fn refresh_detected_setup(replace_existing_keys: bool) {
             let state: i32 = startup_state(error.as_mut_ptr(), 200);
             show_startup_state(state, error.as_ptr());
         }
-        set_text(W.key_search_status, w!("Windows could not start the setup check. Try Find API keys again."));
+        set_message(W.key_search_status, "Windows could not start the setup check. Try Find API keys again.");
     }
 }
 
@@ -2061,7 +2134,7 @@ unsafe fn apply_pulsarr_key(result: *const KeyDiscovery, original_key: *const u1
     let mut current: [u16; KEYN] = [0; KEYN];
     get_text(W.pulsarr_key, current.as_mut_ptr(), KEYN as i32, false);
     if wide_cmp(current.as_ptr(), original_key) != 0 {
-        set_text(W.pulsarr_key_status, w!("Your latest change was kept. Choose Find key again to replace it."));
+        set_message(W.pulsarr_key_status, "Your latest change was kept. Choose Find key again to replace it.");
         return false;
     }
     set_text(W.pulsarr_key_status, (&raw const (*result).message).cast::<u16>());
@@ -2157,6 +2230,9 @@ unsafe fn discovery_finished(job: *mut DiscoveryJob) {
     ) {
         filled += 1;
     }
+    if (*job).pulsarr_needs_key && W.pulsarr_key.is_null() {
+        create_pulsarr_key_fields(W.panels[1].window, true);
+    }
     if (*job).has_pulsarr_key
         && apply_pulsarr_key(&raw mut (*job).pulsarr_found, (&raw const (*job).pulsarr_key).cast::<u16>())
     {
@@ -2179,7 +2255,7 @@ unsafe fn discovery_finished(job: *mut DiscoveryJob) {
         saved = store_save(W.store, W.settings, error.as_mut_ptr(), MSGN);
     }
     if !saved {
-        set_text(W.key_search_status, w!("The setup check or saving could not finish. Any keys already shown have been kept. Try Find API keys again, or use Save connections."));
+        set_message(W.key_search_status, "The setup check or saving could not finish. Any keys already shown have been kept. Try Find API keys again, or use Save connections.");
     } else if filled == 1 {
         set_text(
             W.key_search_status,
@@ -2231,13 +2307,13 @@ unsafe fn find_pulsarr_key() {
     }
     W.retrieving_keys = true;
     set_busy(busy());
-    set_text(W.pulsarr_key_status, w!("Looking in Pulsarr's database on this PC..."));
+    set_message(W.pulsarr_key_status, "Looking in Pulsarr's database on this PC...");
     let job: *mut PulsarrKeyJob = xalloc::<PulsarrKeyJob>(size_of::<PulsarrKeyJob>());
     get_text(W.pulsarr_key, (&raw mut (*job).original_key).cast::<u16>(), KEYN as i32, false);
-    if !start_thread(Some(pulsarr_key_thread), job.cast::<void>(), size_of::<PulsarrKeyJob>()) {
+    if !start_thread(Some(pulsarr_key_thread), job) {
         W.retrieving_keys = false;
         set_busy(busy());
-        set_text(W.pulsarr_key_status, w!("Windows could not start the search. Try Find key again."));
+        set_message(W.pulsarr_key_status, "Windows could not start the search. Try Find key again.");
     }
 }
 
@@ -2247,7 +2323,7 @@ unsafe fn pulsarr_key_finished(job: *mut PulsarrKeyJob) {
     if apply_pulsarr_key(&raw mut (*job).found, (&raw const (*job).original_key).cast::<u16>())
         && !store_save(W.store, W.settings, error.as_mut_ptr(), MSGN)
     {
-        set_text(W.pulsarr_key_status, w!("The key could not be saved. Try Find key again."));
+        set_message(W.pulsarr_key_status, "The key could not be saved. Try Find key again.");
     }
     W.retrieving_keys = false;
     set_busy(busy());
@@ -2275,31 +2351,37 @@ unsafe fn refresh_app_update_controls() {
     if checking && !W.has_app_update {
         let next: i64 = next_app_update_check();
         if next <= time_now() {
-            str_copy(text.as_mut_ptr(), 200, w!("Next automatic check: in a moment."));
+            write_message(text.as_mut_ptr(), 200, "Next automatic check: in a moment.");
         } else {
             time_format_local(next, w!("ddd, MMM d"), w!(" at "), w!("h:mm tt"), when.as_mut_ptr(), 120);
             wide_format(text.as_mut_ptr(), 200, &[Text(w!("Next automatic check: ")), Text(when.as_ptr())]);
         }
     } else if installed && !checking {
-        str_copy(text.as_mut_ptr(), 200, w!("Automatic checks are off. You can still check at any time."));
+        write_message(text.as_mut_ptr(), 200, "Automatic checks are off. You can still check at any time.");
     }
 
     set_text(W.app_update_next, text.as_ptr());
     enable(W.app_update_check, !W.app_update_busy);
     ui_spinner_set(W.app_update_ring, W.app_update_busy);
-    show(W.app_update_install, W.has_app_update);
-    if !installed {
-        str_copy(text.as_mut_ptr(), 200, w!("Open download page"));
-    } else if W.has_app_update {
+    if !W.has_app_update {
+        show(W.app_update_install, false);
+        return;
+    }
+    if W.app_update_install.is_null() {
+        W.app_update_install =
+            ui_button(W.panels[1].window, ID_APP_UPDATE_INSTALL, w!(""), BUTTON_ACCENT, SURFACE_CARD);
+        insert_after(W.app_update_install, W.app_update_check);
+    }
+    show(W.app_update_install, true);
+    if installed {
         wide_format(
             text.as_mut_ptr(),
             200,
             &[Text(w!("Install version ")), Text((&raw const W.app_update.version).cast::<u16>())],
         );
     } else {
-        str_copy(text.as_mut_ptr(), 200, w!("Install update"));
+        str_copy(text.as_mut_ptr(), 200, w!("Open download page"));
     }
-
     set_text(W.app_update_install, text.as_ptr());
     enable(W.app_update_install, !W.app_update_busy && (!installed || (!busy() && !W.retrieving_keys)));
 }
@@ -2335,14 +2417,14 @@ unsafe fn check_app_update(automatic: bool) {
     }
     W.app_update_busy = true;
     refresh_app_update_controls();
-    set_text(W.app_update_status, w!("Checking for a new version..."));
+    set_message(W.app_update_status, "Checking for a new version...");
     let job: *mut UpdateCheckJob = xalloc::<UpdateCheckJob>(size_of::<UpdateCheckJob>());
     (*job).automatic = automatic;
-    if !start_thread(Some(update_check_thread), job.cast::<void>(), size_of::<UpdateCheckJob>()) {
+    if !start_thread(Some(update_check_thread), job) {
         W.app_update_busy = false;
         W.next_app_update_attempt = time_now() + TICKS_PER_HOUR;
         refresh_app_update_controls();
-        set_text(W.app_update_status, w!("Windows could not start the update check. Try again."));
+        set_message(W.app_update_status, "Windows could not start the update check. Try again.");
     }
 }
 
@@ -2532,7 +2614,7 @@ unsafe fn install_app_update(automatic: bool) {
         return;
     }
     if busy() || W.retrieving_keys {
-        set_text(W.app_update_status, w!("Wait for the current check or installation to finish, then try again."));
+        set_message(W.app_update_status, "Wait for the current check or installation to finish, then try again.");
         return;
     }
     if !self_update_may_install(W.settings, automatic) || !save_settings(Save::Connections) {
@@ -2557,7 +2639,7 @@ unsafe fn install_app_update(automatic: bool) {
         PATHN,
         (&raw const (*W.store).data_directory).cast::<u16>(),
     );
-    if !start_thread(Some(update_download_thread), job.cast::<void>(), size_of::<UpdateDownloadJob>()) {
+    if !start_thread(Some(update_download_thread), job) {
         app_update_failed(w!("Windows could not start the download. Try again."), automatic);
     }
 }
@@ -2607,7 +2689,7 @@ unsafe fn cancel_app_install(file: *const u16) -> bool {
         DeleteFileW(file);
     }
     W.app_update_busy = false;
-    set_text(W.app_update_status, w!("Automatic installation canceled. The update is still available."));
+    set_message(W.app_update_status, "Automatic installation canceled. The update is still available.");
     show_summary(
         w!("Update canceled"),
         w!("Automatic installation was turned off. No setup program was started."),
@@ -2821,6 +2903,9 @@ unsafe fn change_interval(controls: *const TimingControls, mut delta: i32) {
 }
 
 unsafe fn select_tab(tab: i32) {
+    if tab == 1 && W.tab != 1 {
+        set_settings_busy(!W.rows[0].editable);
+    }
     if W.panels[tab as usize].dirty {
         layout_panel(tab);
     }
@@ -2990,7 +3075,7 @@ unsafe fn on_command(id: i32, code: i32, control: *mut void) {
                     );
                 }
             }
-            ID_PULSARR_KEY => {
+            ID_PULSARR_KEY if !W.pulsarr_key.is_null() => {
                 if (code as u32 == EN_CHANGE) && !W.initializing {
                     get_text(W.pulsarr_key, text.as_mut_ptr(), KEYN as i32, true);
                     if wide_cmp((&raw const (*program(APP_PULSARR)).api_key).cast::<u16>(), text.as_ptr()) != 0 {
@@ -3000,7 +3085,7 @@ unsafe fn on_command(id: i32, code: i32, control: *mut void) {
                     erase(text.as_mut_ptr(), size_of::<[u16; KEYN]>());
                 }
             }
-            ID_PULSARR_KEY_SHOW => {
+            ID_PULSARR_KEY_SHOW if !W.pulsarr_key.is_null() => {
                 toggle_reveal(W.pulsarr_key, W.pulsarr_key_show);
             }
             ID_RADARR_KEY_SHOW => {
@@ -3009,7 +3094,7 @@ unsafe fn on_command(id: i32, code: i32, control: *mut void) {
             ID_SONARR_KEY_SHOW => {
                 toggle_reveal(W.sonarr_key, W.sonarr_key_show);
             }
-            ID_FIND_PULSARR_KEY => {
+            ID_FIND_PULSARR_KEY if !W.pulsarr_key.is_null() => {
                 find_pulsarr_key();
             }
             ID_STARTUP => {
@@ -3042,7 +3127,7 @@ unsafe fn on_command(id: i32, code: i32, control: *mut void) {
             ID_SAVE_CONNECTIONS => {
                 if save_settings(Save::Reviewed) {
                     set_busy(busy());
-                    set_text(W.settings_status, w!("Connection details saved. Check for updates to test them."));
+                    set_message(W.settings_status, "Connection details saved. Check for updates to test them.");
                     show_summary(
                         w!("Settings saved"),
                         w!("Check for updates to test your connections."),
@@ -3207,7 +3292,7 @@ unsafe extern "system" fn window_proc(window: *mut void, message: u32, wparam: u
         }
         WM_APP_RESULT => {
             if !W.exiting {
-                apply_result(lparam as *const UpdateResult);
+                apply_result(lparam as *const RowUpdate);
             }
             release(lparam as *mut void);
             return 0;
@@ -3318,12 +3403,16 @@ unsafe extern "system" fn window_proc(window: *mut void, message: u32, wparam: u
 }
 
 #[inline(never)]
-unsafe fn label(parent: *mut void, value: *const u16, font: i32, role: i32, surface: i32) -> *mut void {
-    ui_label(parent, value, font, role, surface)
+unsafe fn label(parent: *mut void, value: &str, font: i32, role: i32, surface: i32) -> *mut void {
+    // A static control copies the text during creation.
+    let mut buffer = core::mem::MaybeUninit::<[u16; MSGN]>::uninit();
+    let text = buffer.as_mut_ptr().cast();
+    write_message(text, MSGN, value);
+    ui_label(parent, text, font, role, surface)
 }
 
 #[inline(never)]
-unsafe fn create_info(bar: *mut InfoBar, parent: *mut void, title: *const u16, message: *const u16) {
+unsafe fn create_info(bar: *mut InfoBar, parent: *mut void, title: &str, message: &str) {
     (*bar).title = label(parent, title, FONT_STRONG, TEXT_PRIMARY, SURFACE_INFO);
     (*bar).message = label(parent, message, FONT_BODY, TEXT_PRIMARY, SURFACE_INFO);
     (*bar).severity = NOTICE_INFO;
@@ -3338,9 +3427,9 @@ unsafe fn add_items(combo: *mut void, items: &[*const u16]) {
 
 unsafe fn create_updates_tab(parent: *mut void) {
     let mut name: [u16; 160] = [0; 160];
-    create_info(&raw mut W.summary, parent, w!("Ready when you are"), w!("Check now, or enable a schedule in Settings. Scheduled runs install updates only for apps with Automatic install turned on."));
-    W.apps_title = label(parent, w!("Your applications"), FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
-    W.monitored_text = label(parent, w!(""), FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    create_info(&raw mut W.summary, parent, "Ready when you are", "Check now, or enable a schedule in Settings. Scheduled runs install updates only for apps with Automatic install turned on.");
+    W.apps_title = label(parent, "Your applications", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
+    W.monitored_text = label(parent, "", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
     for i in 0..APP_COUNT {
         let row: *mut ProgramRow = &raw mut W.rows[i as usize];
         let id: i32 = i;
@@ -3349,30 +3438,25 @@ unsafe fn create_updates_tab(parent: *mut void) {
         (*row).state = STATE_NOT_CHECKED;
         str_copy((&raw mut (*row).installed).cast::<u16>(), VERN, w!("Not checked"));
         str_copy((&raw mut (*row).available).cast::<u16>(), VERN, w!("Not checked"));
-        str_copy((&raw mut (*row).message).cast::<u16>(), MSGN, w!("Ready to check for updates."));
-        (*row).name = label(parent, app_name(id), FONT_SUBTITLE, TEXT_PRIMARY, SURFACE_CARD);
-        (*row).description = label(parent, app_description(id), FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        (*row).state_text = label(parent, w!(""), FONT_STRONG, TEXT_PRIMARY, SURFACE_CARD);
-        (*row).version = label(parent, w!(""), FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        (*row).message_text = label(parent, w!(""), FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        (*row).monitor_header = label(parent, w!("Monitor"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
+        write_message((&raw mut (*row).message).cast::<u16>(), MSGN, "Ready to check for updates.");
+        (*row).name = ui_label(parent, app_name(id), FONT_SUBTITLE, TEXT_PRIMARY, SURFACE_CARD);
+        (*row).description = ui_label(parent, app_description(id), FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
+        (*row).state_text = label(parent, "", FONT_STRONG, TEXT_PRIMARY, SURFACE_CARD);
+        (*row).version = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
+        (*row).message_text = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
+        (*row).monitor_header = label(parent, "Monitor", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
         wide_format(name.as_mut_ptr(), 160, &[Text(w!("Monitor ")), Text(app_name(id))]);
         (*row).monitor = ui_button(parent, ID_MONITOR + i, name.as_ptr(), BUTTON_SWITCH, SURFACE_CARD);
-        (*row).auto_header = label(parent, w!("Automatic install"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
+        (*row).auto_header = label(parent, "Automatic install", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
         wide_format(name.as_mut_ptr(), 160, &[Text(w!("Automatically install updates for ")), Text(app_name(id))]);
         (*row).auto_install = ui_button(parent, ID_AUTO_INSTALL + i, name.as_ptr(), BUTTON_SWITCH, SURFACE_CARD);
         set_checked((*row).monitor, (*(*row).settings).enabled);
         set_checked((*row).auto_install, !app_is_development() && (*(*row).settings).auto_install);
     }
-    W.activity_title = label(parent, w!("Recent activity"), FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
+    W.activity_title = label(parent, "Recent activity", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
     W.open_logs = ui_button(parent, ID_OPEN_LOGS, w!("Open log folder"), BUTTON_STANDARD, SURFACE_PAGE);
-    W.empty_activity = label(
-        parent,
-        w!("Your checks and update results will appear here."),
-        FONT_BODY,
-        TEXT_SECONDARY,
-        SURFACE_CARD,
-    );
+    W.empty_activity =
+        label(parent, "Your checks and update results will appear here.", FONT_BODY, TEXT_SECONDARY, SURFACE_CARD);
 }
 
 unsafe fn create_timing(
@@ -3383,11 +3467,15 @@ unsafe fn create_timing(
 ) {
     let daily = (*timing).mode == SCHEDULE_DAILY;
     (*controls).timing = timing;
-    (*controls).mode_label = label(parent, w!("When to check"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
+    (*controls).mode_label = label(parent, "When to check", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
     (*controls).mode = ui_combo(parent, first_id + TIMING_MODE);
     add_items((*controls).mode, &[w!("At regular intervals"), w!("At a set time")]);
     SendMessageW((*controls).mode, CB_SETCURSEL, daily as usize, 0);
     create_time_fields(controls, daily, false);
+}
+
+unsafe fn insert_after(control: *mut void, previous: *mut void) {
+    SetWindowPos(control, previous, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 }
 
 unsafe fn create_time_fields(controls: *mut TimingControls, daily: bool, switching: bool) {
@@ -3399,14 +3487,14 @@ unsafe fn create_time_fields(controls: *mut TimingControls, daily: bool, switchi
     let mut previous = (*controls).mode;
     let mut insert = |control| {
         if switching {
-            SetWindowPos(control, previous, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            insert_after(control, previous);
             previous = control;
         }
         control
     };
     if !daily {
         (*controls).interval_label =
-            insert(label(parent, w!("Time between checks"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
+            insert(label(parent, "Time between checks", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
         let edit = insert(ui_edit(parent, first_id + TIMING_INTERVAL, false, null()));
         (*controls).interval = edit;
         SetWindowLongW(edit, GWL_STYLE, GetWindowLongW(edit, GWL_STYLE) | ES_NUMBER);
@@ -3421,10 +3509,10 @@ unsafe fn create_time_fields(controls: *mut TimingControls, daily: bool, switchi
         show_interval(controls);
         return;
     }
-    (*controls).time_label = insert(label(parent, w!("Local time"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
+    (*controls).time_label = insert(label(parent, "Local time", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
     (*controls).hour = insert(ui_combo(parent, first_id + TIMING_HOUR));
     (*controls).minute = insert(ui_combo(parent, first_id + TIMING_MINUTE));
-    (*controls).days_label = insert(label(parent, w!("On these days"), FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
+    (*controls).days_label = insert(label(parent, "On these days", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD));
     for i in 0..7 {
         // Windows numbers locale day names from Monday. The settings mask starts on Sunday.
         let day = (W.first_day + i) % 7;
@@ -3439,6 +3527,36 @@ unsafe fn create_time_fields(controls: *mut TimingControls, daily: bool, switchi
     }
 }
 
+// Most installations never need this group. A discovery result can add
+// it later, so keep its tab order identical to a saved key's fields.
+unsafe fn create_pulsarr_key_fields(parent: *mut void, late: bool) {
+    let card = SURFACE_CARD;
+    W.pulsarr_key_title = label(parent, "Pulsarr API key", FONT_STRONG, TEXT_PRIMARY, card);
+    W.pulsarr_key_description = label(parent, "Pulsarr requires sign-in, so the updater needs a key to ask whether Pulsarr is syncing. Find key reads one from Pulsarr on this PC.", FONT_CAPTION, TEXT_SECONDARY, card);
+    W.pulsarr_key = ui_edit(parent, ID_PULSARR_KEY, true, null());
+    W.pulsarr_key_show = ui_button(parent, ID_PULSARR_KEY_SHOW, w!("Show"), BUTTON_STANDARD, card);
+    W.find_pulsarr_key = ui_button(parent, ID_FIND_PULSARR_KEY, w!("Find key"), BUTTON_STANDARD, card);
+    W.pulsarr_key_status = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, card);
+    ui_add_tooltip(
+        W.find_pulsarr_key,
+        w!("Read an API key from Pulsarr's database on this PC. Nothing in Pulsarr is changed."),
+    );
+    if late {
+        let mut previous = W.rows[APP_COUNT as usize - 1].usage_description;
+        for field in [
+            W.pulsarr_key_title,
+            W.pulsarr_key_description,
+            W.pulsarr_key,
+            W.pulsarr_key_show,
+            W.find_pulsarr_key,
+            W.pulsarr_key_status,
+        ] {
+            insert_after(field, previous);
+            previous = field;
+        }
+    }
+}
+
 unsafe fn create_settings_tab(parent: *mut void) {
     const THEMES: [*const u16; 3] = [w!("Dark"), w!("Light"), w!("Use Windows setting")];
     let card: i32 = SURFACE_CARD;
@@ -3450,45 +3568,41 @@ unsafe fn create_settings_tab(parent: *mut void) {
         (size_of::<u32>() / size_of::<u16>()) as i32,
     );
     W.first_day = ((first_day + 1) % 7) as i32;
-    W.settings_title = label(parent, w!("Make it run your way"), FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
-    W.settings_intro = label(parent, w!("Preferences and automatically found keys save themselves. Use Save connections after entering details by hand."), FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
-    W.schedule_title = label(parent, w!("Scheduled updates"), FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.settings_title = label(parent, "Make it run your way", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
+    W.settings_intro = label(parent, "Preferences and automatically found keys save themselves. Use Save connections after entering details by hand.", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    W.schedule_title = label(parent, "Scheduled updates", FONT_SUBTITLE, TEXT_PRIMARY, card);
     W.schedule_description = label(
         parent,
-        w!("Check monitored apps and apply their automatic install preferences."),
+        "Check monitored apps and apply their automatic install preferences.",
         FONT_BODY,
         TEXT_SECONDARY,
         card,
     );
     W.schedule_toggle = ui_button(parent, ID_SCHEDULE_TOGGLE, w!("Enable scheduled updates"), BUTTON_SWITCH, card);
     create_timing(&raw mut W.schedule_timing, parent, &raw mut (*W.settings).schedule, ID_SCHEDULE_TIMING);
-    W.schedule_detail = label(parent, w!(""), FONT_BODY, TEXT_SECONDARY, card);
+    W.schedule_detail = label(parent, "", FONT_BODY, TEXT_SECONDARY, card);
     W.schedule_check_now = ui_button(parent, ID_SCHEDULE_CHECK_NOW, w!("Check now"), BUTTON_STANDARD, card);
-    W.schedule_note = label(parent, w!("The app must be running for scheduled checks. Missed checks run when it is next available. Updates may briefly interrupt playback or downloads unless you turn on Wait while apps are in use below."), FONT_CAPTION, TEXT_SECONDARY, card);
-    W.usage_title = label(parent, w!("Wait while apps are in use"), FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.usage_description = label(parent, w!("Automatic installs skip a checked app while it is busy and try again in about 30 minutes. Checking for updates is not affected."), FONT_BODY, TEXT_SECONDARY, card);
+    W.schedule_note = label(parent, "The app must be running for scheduled checks. Missed checks run when it is next available. Updates may briefly interrupt playback or downloads unless you turn on Wait while apps are in use below.", FONT_CAPTION, TEXT_SECONDARY, card);
+    W.usage_title = label(parent, "Wait while apps are in use", FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.usage_description = label(parent, "Automatic installs skip a checked app while it is busy and try again in about 30 minutes. Checking for updates is not affected.", FONT_BODY, TEXT_SECONDARY, card);
     for i in 0..APP_COUNT {
         W.rows[i as usize].usage = ui_button(parent, ID_USAGE + i, app_name(i), BUTTON_CHECK, card);
         W.rows[i as usize].usage_description =
-            label(parent, app_usage_description(i), FONT_CAPTION, TEXT_SECONDARY, card);
+            ui_label(parent, app_usage_description(i), FONT_CAPTION, TEXT_SECONDARY, card);
         set_checked(W.rows[i as usize].usage, (*(W.rows[i as usize].settings)).wait_while_in_use);
     }
-    // Shown only when Pulsarr requires sign-in, so its busy check needs a key.
-    W.pulsarr_key_title = label(parent, w!("Pulsarr API key"), FONT_STRONG, TEXT_PRIMARY, card);
-    W.pulsarr_key_description = label(parent, w!("Pulsarr requires sign-in, so the updater needs a key to ask whether Pulsarr is syncing. Find key reads one from Pulsarr on this PC."), FONT_CAPTION, TEXT_SECONDARY, card);
-    W.pulsarr_key = ui_edit(parent, ID_PULSARR_KEY, true, null());
-    W.pulsarr_key_show = ui_button(parent, ID_PULSARR_KEY_SHOW, w!("Show"), BUTTON_STANDARD, card);
-    W.find_pulsarr_key = ui_button(parent, ID_FIND_PULSARR_KEY, w!("Find key"), BUTTON_STANDARD, card);
-    W.pulsarr_key_status = label(parent, w!(""), FONT_CAPTION, TEXT_SECONDARY, card);
-    W.appearance_title = label(parent, w!("Appearance & background behavior"), FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.theme_label = label(parent, w!("Color mode"), FONT_BODY, TEXT_PRIMARY, card);
+    if (*program(APP_PULSARR)).api_key[0] != 0 {
+        create_pulsarr_key_fields(parent, false);
+    }
+    W.appearance_title = label(parent, "Appearance & background behavior", FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.theme_label = label(parent, "Color mode", FONT_BODY, TEXT_PRIMARY, card);
     W.theme = ui_combo(parent, ID_THEME);
     add_items(W.theme, &THEMES);
-    W.tray_label = label(parent, w!("Keep running in the notification area"), FONT_BODY, TEXT_PRIMARY, card);
+    W.tray_label = label(parent, "Keep running in the notification area", FONT_BODY, TEXT_PRIMARY, card);
     W.tray_toggle = ui_button(parent, ID_TRAY, w!("Minimize and close to tray"), BUTTON_SWITCH, card);
     W.tray_note = label(
         parent,
-        w!("Minimize or close the window to hide it. Right-click the tray icon to exit."),
+        "Minimize or close the window to hide it. Right-click the tray icon to exit.",
         FONT_CAPTION,
         TEXT_SECONDARY,
         card,
@@ -3496,10 +3610,12 @@ unsafe fn create_settings_tab(parent: *mut void) {
     W.start_minimized =
         ui_button(parent, ID_START_MINIMIZED, w!("Start in the notification area"), BUTTON_CHECK, card);
     W.startup = ui_button(parent, ID_STARTUP, w!("Start with Windows when I sign in"), BUTTON_CHECK, card);
-    W.app_update_title = label(parent, w!("Auto-update"), FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.app_update_description = label(parent, w!("Keep Media Center Updater itself up to date with new versions from GitHub. Each download is checked against its published checksum before it runs."), FONT_BODY, TEXT_SECONDARY, card);
-    create_info(&raw mut W.app_update_unavailable, parent, w!("Only for installed copies"), w!("Auto-update works when Media Center Updater was installed with its setup program (MediaCenterUpdater-Setup.exe). This copy can still check, then you can download the new version yourself."));
-    W.app_update_check_label = label(parent, w!("Check for new versions"), FONT_BODY, TEXT_PRIMARY, card);
+    W.app_update_title = label(parent, "Auto-update", FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.app_update_description = label(parent, "Keep Media Center Updater itself up to date with new versions from GitHub. Each download is checked against its published checksum before it runs.", FONT_BODY, TEXT_SECONDARY, card);
+    if !self_update_is_installed_copy() {
+        create_info(&raw mut W.app_update_unavailable, parent, "Only for installed copies", "Auto-update works when Media Center Updater was installed with its setup program (MediaCenterUpdater-Setup.exe). This copy can still check, then you can download the new version yourself.");
+    }
+    W.app_update_check_label = label(parent, "Check for new versions", FONT_BODY, TEXT_PRIMARY, card);
     W.app_update_check_toggle = ui_button(
         parent,
         ID_APP_UPDATE_CHECK_TOGGLE,
@@ -3509,13 +3625,12 @@ unsafe fn create_settings_tab(parent: *mut void) {
     );
     W.app_update_check_note = label(
         parent,
-        w!("Checks when the app starts and at the times chosen below, and tells you when a new version is ready."),
+        "Checks when the app starts and at the times chosen below, and tells you when a new version is ready.",
         FONT_CAPTION,
         TEXT_SECONDARY,
         card,
     );
-    W.app_update_install_label =
-        label(parent, w!("Install new versions automatically"), FONT_BODY, TEXT_PRIMARY, card);
+    W.app_update_install_label = label(parent, "Install new versions automatically", FONT_BODY, TEXT_PRIMARY, card);
     W.app_update_install_toggle = ui_button(
         parent,
         ID_APP_UPDATE_INSTALL_TOGGLE,
@@ -3523,64 +3638,64 @@ unsafe fn create_settings_tab(parent: *mut void) {
         BUTTON_SWITCH,
         card,
     );
-    W.app_update_install_note = label(parent, w!("Waits until no app updates are running, then installs and reopens the updater. Your settings are kept."), FONT_CAPTION, TEXT_SECONDARY, card);
+    W.app_update_install_note = label(
+        parent,
+        "Waits until no app updates are running, then installs and reopens the updater. Your settings are kept.",
+        FONT_CAPTION,
+        TEXT_SECONDARY,
+        card,
+    );
     create_timing(
         &raw mut W.app_update_timing,
         parent,
         &raw mut (*W.settings).app_update_timing,
         ID_APP_UPDATE_TIMING,
     );
-    W.app_update_next = label(parent, w!(""), FONT_CAPTION, TEXT_SECONDARY, card);
+    W.app_update_next = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, card);
     W.app_update_check = ui_button(parent, ID_APP_UPDATE_CHECK, w!("Check now"), BUTTON_STANDARD, card);
-    W.app_update_install = ui_button(parent, ID_APP_UPDATE_INSTALL, w!("Install update"), BUTTON_ACCENT, card);
     W.app_update_ring = ui_spinner(parent, card);
-    W.app_update_status = label(parent, w!(""), FONT_BODY, TEXT_SECONDARY, card);
-    W.connections_title = label(parent, w!("Radarr & Sonarr connections"), FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.connections_intro = label(parent, w!("An API key is like a password that lets this updater check Radarr or Sonarr and ask it to install updates. We look for both keys on this PC when the updater opens and fill in any empty boxes. You usually do not need to enter them yourself."), FONT_BODY, TEXT_SECONDARY, card);
-    W.connections_help = label(parent, w!("If a key is missing or has changed, choose Find API keys again. Found keys are filled in and saved securely for your Windows account. If we cannot find a key, you can copy it from that app's Settings → General → Security page. Plex and SABnzbd do not need a key. If Pulsarr needs one, it appears under Wait while apps are in use."), FONT_BODY, TEXT_SECONDARY, card);
-    W.radarr_url_label = label(parent, w!("Radarr URL"), FONT_BODY, TEXT_PRIMARY, card);
+    W.app_update_status = label(parent, "", FONT_BODY, TEXT_SECONDARY, card);
+    W.connections_title = label(parent, "Radarr & Sonarr connections", FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.connections_intro = label(parent, "An API key is like a password that lets this updater check Radarr or Sonarr and ask it to install updates. We look for both keys on this PC when the updater opens and fill in any empty boxes. You usually do not need to enter them yourself.", FONT_BODY, TEXT_SECONDARY, card);
+    W.connections_help = label(parent, "If a key is missing or has changed, choose Find API keys again. Found keys are filled in and saved securely for your Windows account. If we cannot find a key, you can copy it from that app's Settings → General → Security page. Plex and SABnzbd do not need a key. If Pulsarr needs one, it appears under Wait while apps are in use.", FONT_BODY, TEXT_SECONDARY, card);
+    W.radarr_url_label = label(parent, "Radarr URL", FONT_BODY, TEXT_PRIMARY, card);
     W.radarr_url = ui_edit(parent, ID_RADARR_URL, false, w!("http://localhost:7878"));
-    W.radarr_key_label = label(parent, w!("Radarr API key"), FONT_BODY, TEXT_PRIMARY, card);
+    W.radarr_key_label = label(parent, "Radarr API key", FONT_BODY, TEXT_PRIMARY, card);
     W.radarr_key = ui_edit(parent, ID_RADARR_KEY, true, null());
     W.radarr_key_show = ui_button(parent, ID_RADARR_KEY_SHOW, w!("Show"), BUTTON_STANDARD, card);
-    W.radarr_key_status = label(parent, w!("Looking for Radarr's key..."), FONT_BODY, TEXT_SECONDARY, card);
-    W.sonarr_url_label = label(parent, w!("Sonarr URL"), FONT_BODY, TEXT_PRIMARY, card);
+    W.radarr_key_status = label(parent, "Looking for Radarr's key...", FONT_BODY, TEXT_SECONDARY, card);
+    W.sonarr_url_label = label(parent, "Sonarr URL", FONT_BODY, TEXT_PRIMARY, card);
     W.sonarr_url = ui_edit(parent, ID_SONARR_URL, false, w!("http://localhost:8989"));
-    W.sonarr_key_label = label(parent, w!("Sonarr API key"), FONT_BODY, TEXT_PRIMARY, card);
+    W.sonarr_key_label = label(parent, "Sonarr API key", FONT_BODY, TEXT_PRIMARY, card);
     W.sonarr_key = ui_edit(parent, ID_SONARR_KEY, true, null());
     W.sonarr_key_show = ui_button(parent, ID_SONARR_KEY_SHOW, w!("Show"), BUTTON_STANDARD, card);
-    W.sonarr_key_status = label(parent, w!("Looking for Sonarr's key..."), FONT_BODY, TEXT_SECONDARY, card);
+    W.sonarr_key_status = label(parent, "Looking for Sonarr's key...", FONT_BODY, TEXT_SECONDARY, card);
     W.find_keys = ui_button(parent, ID_FIND_KEYS, w!("Find API keys again"), BUTTON_STANDARD, card);
     W.save_connections = ui_button(parent, ID_SAVE_CONNECTIONS, w!("Save connections"), BUTTON_STANDARD, card);
     W.key_search_ring = ui_spinner(parent, card);
-    W.key_search_status = label(parent, w!(""), FONT_BODY, TEXT_SECONDARY, card);
-    W.pulsarr_title = label(parent, w!("Pulsarr installation"), FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.pulsarr_description = label(parent, w!("For automatic updates, Pulsarr needs its Windows installer and Windows service. A service is a background program that Windows manages, so the installer can stop Pulsarr, update it, and start it again. We check the installation on this PC below; you do not need to reinstall Pulsarr if it already meets this requirement."), FONT_BODY, TEXT_SECONDARY, card);
+    W.key_search_status = label(parent, "", FONT_BODY, TEXT_SECONDARY, card);
+    W.pulsarr_title = label(parent, "Pulsarr installation", FONT_SUBTITLE, TEXT_PRIMARY, card);
+    W.pulsarr_description = label(parent, "For automatic updates, Pulsarr needs its Windows installer and Windows service. A service is a background program that Windows manages, so the installer can stop Pulsarr, update it, and start it again. We check the installation on this PC below; you do not need to reinstall Pulsarr if it already meets this requirement.", FONT_BODY, TEXT_SECONDARY, card);
     create_info(
         &raw mut W.pulsarr_setup,
         parent,
-        w!("Checking Pulsarr's installation"),
-        w!("Checking whether this PC already has the supported setup..."),
+        "Checking Pulsarr's installation",
+        "Checking whether this PC already has the supported setup...",
     );
-    create_info(
-        &raw mut W.administrator,
-        parent,
-        w!("Administrator access"),
-        w!("Installing Windows apps and enabling sign-in startup may require administrator access."),
-    );
-    W.elevate = {
+    if !app_is_development() && !is_administrator() {
+        create_info(
+            &raw mut W.administrator,
+            parent,
+            "Administrator access",
+            "Installing Windows apps and enabling sign-in startup may require administrator access.",
+        );
         W.administrator.action =
             ui_button(parent, ID_ELEVATE, w!("Restart as administrator"), BUTTON_STANDARD, SURFACE_INFO);
-        W.administrator.action
-    };
-    W.settings_status = label(parent, w!(""), FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    }
+    W.settings_status = label(parent, "", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
     W.exit_button = ui_button(parent, ID_EXIT, w!("Exit Media Center Updater"), BUTTON_STANDARD, SURFACE_PAGE);
-    W.version_text = label(parent, VERSION_LABEL, FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
+    W.version_text = ui_label(parent, VERSION_LABEL, FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
     ui_add_tooltip(W.schedule_check_now, w!("Run a scheduled check now: check monitored apps and install updates where Automatic install is on. The next scheduled check is not changed."));
-    ui_add_tooltip(
-        W.find_pulsarr_key,
-        w!("Read an API key from Pulsarr's database on this PC. Nothing in Pulsarr is changed."),
-    );
     ui_add_tooltip(W.find_keys, w!("Read Radarr, Sonarr, and Pulsarr's settings on this PC again. Replace keys only when a matching key is found."));
 }
 
@@ -3603,7 +3718,6 @@ unsafe fn load_controls() {
     set_checked(W.start_minimized, (*settings).start_minimized);
     set_checked(W.app_update_check_toggle, (*settings).app_update_check);
     set_checked(W.app_update_install_toggle, (*settings).app_update_install);
-    info_open(&raw mut W.app_update_unavailable, !self_update_is_installed_copy());
     str_copy(text.as_mut_ptr(), 200, CURRENT_VERSION);
     if (*settings).last_app_update_check.has {
         format_time((*settings).last_app_update_check.ticks, when.as_mut_ptr(), 80);
@@ -3616,12 +3730,11 @@ unsafe fn load_controls() {
     SetWindowTextW(W.radarr_key, (&raw const (*program(APP_RADARR)).api_key).cast::<u16>());
     SetWindowTextW(W.sonarr_url, (&raw const (*program(APP_SONARR)).server_url).cast::<u16>());
     SetWindowTextW(W.sonarr_key, (&raw const (*program(APP_SONARR)).api_key).cast::<u16>());
-    SetWindowTextW(W.pulsarr_key, (&raw const (*program(APP_PULSARR)).api_key).cast::<u16>());
+    if !W.pulsarr_key.is_null() {
+        SetWindowTextW(W.pulsarr_key, (&raw const (*program(APP_PULSARR)).api_key).cast::<u16>());
+    }
     if app_is_development() {
-        info_open(&raw mut W.administrator, false);
-        set_text(W.settings_status, w!("Development copy. Checks only, including scheduled runs."));
-    } else {
-        info_open(&raw mut W.administrator, !is_administrator());
+        set_message(W.settings_status, "Development copy. Checks only, including scheduled runs.");
     }
     let mut entries = null_mut();
     W.activity_count = read_recent_activity(W.store, ACTIVITY_ROWS, |capacity| {
@@ -3682,7 +3795,7 @@ pub(crate) unsafe fn main_window_create(
     if (RegisterClassExW(&raw mut window_class) == 0) || (RegisterClassExW(&raw mut panel_class) == 0) {
         return false;
     }
-    ui_init();
+    ui_init(instance);
     W.window = CreateWindowExW(
         WS_EX_CONTROLPARENT,
         window_class.lpszClassName,
@@ -3701,9 +3814,8 @@ pub(crate) unsafe fn main_window_create(
         return false;
     }
     ui_set_dpi(GetDpiForWindow(W.window));
-    W.title = label(W.window, w!("Media Center Updater"), FONT_HEADER, TEXT_PRIMARY, SURFACE_PAGE);
-    W.subtitle =
-        label(W.window, w!("Keep your media services up to date."), FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    W.title = label(W.window, "Media Center Updater", FONT_HEADER, TEXT_PRIMARY, SURFACE_PAGE);
+    W.subtitle = label(W.window, "Keep your media services up to date.", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
     W.busy_ring = ui_spinner(W.window, SURFACE_PAGE);
     W.check = ui_button(W.window, ID_CHECK, w!("Check for updates"), BUTTON_STANDARD, SURFACE_PAGE);
     W.install = ui_button(W.window, ID_INSTALL, w!("Check & install"), BUTTON_ACCENT, SURFACE_PAGE);
@@ -3731,8 +3843,8 @@ pub(crate) unsafe fn main_window_create(
     apply_theme();
     create_updates_tab(W.panels[0].window);
     create_settings_tab(W.panels[1].window);
-    W.next_run_text = label(W.window, w!("Schedule is off"), FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
-    W.background_text = label(W.window, w!("Close to tray is on"), FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
+    W.next_run_text = label(W.window, "Schedule is off", FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
+    W.background_text = label(W.window, "Close to tray is on", FONT_CAPTION, TEXT_SECONDARY, SURFACE_PAGE);
     ui_add_tooltip(W.check, w!("Check versions without installing updates."));
     ui_add_tooltip(W.install, w!("Check monitored apps and install updates where Automatic install is enabled."));
     ui_set_selected(W.tabs[0], true);

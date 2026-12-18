@@ -575,9 +575,9 @@ pub(crate) unsafe extern "system" fn proc_restart_task_xml(
         }
         proc_append_argument(&raw mut joined, *arguments.add(i as usize));
     }
-    sb_append(xml, w!("<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Restart an updated application with standard permissions.</Description></RegistrationInfo><Principals><Principal id=\"Author\">"));
+    sb_append_str(xml, "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Restart an updated application with standard permissions.</Description></RegistrationInfo><Principals><Principal id=\"Author\">");
     append_xml_element(xml, w!("UserId"), sid);
-    sb_append(xml, w!("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings><Actions Context=\"Author\"><Exec>"));
+    sb_append_str(xml, "<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings><Actions Context=\"Author\"><Exec>");
     append_xml_element(xml, w!("Command"), program);
     if joined.len != 0 {
         append_xml_element(xml, w!("Arguments"), joined.p);
@@ -585,7 +585,7 @@ pub(crate) unsafe extern "system" fn proc_restart_task_xml(
     if !directory.is_null() && (*directory != 0) {
         append_xml_element(xml, w!("WorkingDirectory"), directory);
     }
-    sb_append(xml, w!("</Exec></Actions></Task>"));
+    sb_append_str(xml, "</Exec></Actions></Task>");
     sb_free(&raw mut joined);
     true
 }
@@ -606,7 +606,7 @@ unsafe fn restart_via_task(
     let mut system: [u16; PATHN] = [0; PATHN];
     let mut schtasks: [u16; PATHN] = [0; PATHN];
     if !current_user_sid(sid.as_mut_ptr(), 200) {
-        str_copy(detail, detail_cap, w!("user SID unavailable"));
+        write_message(detail, detail_cap, "user SID unavailable");
         return false;
     }
     let mut xml: StrBuf = zeroed();
@@ -631,7 +631,7 @@ unsafe fn restart_via_task(
         if temporary[0] != 0 {
             DeleteFileW(temporary.as_ptr());
         }
-        str_copy(detail, detail_cap, w!("temp XML write failed"));
+        write_message(detail, detail_cap, "temp XML write failed");
         return false;
     }
     new_guid_text(guid.as_mut_ptr(), 40);
@@ -653,9 +653,9 @@ unsafe fn restart_via_task(
     DeleteFileW(temporary.as_ptr());
     if (status != PROC_OK) || (result.exit_code != 0) {
         if status == PROC_TIMED_OUT {
-            str_copy(detail, detail_cap, w!("task create timed out"));
+            write_message(detail, detail_cap, "task create timed out");
         } else if status != PROC_OK {
-            str_copy(detail, detail_cap, w!("schtasks could not start"));
+            write_message(detail, detail_cap, "schtasks could not start");
         } else {
             wide_format(detail, detail_cap, &[Text(w!("task create exit ")), Unsigned(result.exit_code)]);
         }
@@ -672,7 +672,7 @@ unsafe fn restart_via_task(
     } else if status == PROC_TIMED_OUT {
         str_copy(detail, detail_cap, w!("task run timed out"));
     } else if status != PROC_OK {
-        str_copy(detail, detail_cap, w!("task run could not start"));
+        write_message(detail, detail_cap, "task run could not start");
     } else {
         wide_format(detail, detail_cap, &[Text(w!("task run exit ")), Unsigned(result.exit_code)]);
     }
@@ -697,25 +697,25 @@ pub(crate) unsafe extern "system" fn proc_restart(
     }
     if program.is_null() || (*program == 0) {
         if !detail.is_null() && (detail_cap != 0) {
-            str_copy(detail, detail_cap, w!("missing executable path"));
+            write_message(detail, detail_cap, "missing executable path");
         }
         return false;
     }
     if !standard_token(token) {
         if !detail.is_null() && (detail_cap != 0) {
-            str_copy(detail, detail_cap, w!("no standard user token"));
+            write_message(detail, detail_cap, "no standard user token");
         }
         return false;
     }
     if !token_same_user(token) {
         if !detail.is_null() && (detail_cap != 0) {
-            str_copy(detail, detail_cap, w!("token belongs to a different user"));
+            write_message(detail, detail_cap, "token belongs to a different user");
         }
         return false;
     }
     if !file_exists(program) {
         if !detail.is_null() && (detail_cap != 0) {
-            str_copy(detail, detail_cap, w!("executable not found"));
+            write_message(detail, detail_cap, "executable not found");
         }
         return false;
     }

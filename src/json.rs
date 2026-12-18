@@ -30,10 +30,8 @@ fn is_digit(ch: u16) -> bool {
 impl Parser<'_> {
     #[inline]
     unsafe fn skip_space(&mut self) {
-        if *self.cursor <= 32 {
-            while matches!(*self.cursor, 32 | 9 | 10 | 13) {
-                self.cursor = self.cursor.add(1);
-            }
+        while matches!(*self.cursor, 32 | 9 | 10 | 13) {
+            self.cursor = self.cursor.add(1);
         }
     }
 
@@ -97,7 +95,6 @@ impl Parser<'_> {
 
     #[inline(always)]
     unsafe fn value(&mut self, name: *const u16, depth: u32) -> Option<*mut JsonValue> {
-        self.skip_space();
         if depth > MAX_DEPTH || self.remaining == 0 {
             return None;
         }
@@ -128,10 +125,12 @@ impl Parser<'_> {
         Some(node)
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn literal(&mut self, word: *const u16, units: usize) -> bool {
         // The padding covers a truncated literal at the end of the input.
-        if compare_bytes(self.cursor, word, units * 2) != 0 {
+        // All three JSON keywords have four or five UTF-16 units.
+        let head = self.cursor.cast::<u64>().read_unaligned();
+        if head != word.cast::<u64>().read_unaligned() || (units == 5 && *self.cursor.add(4) != *word.add(4)) {
             return false;
         }
         self.cursor = self.cursor.add(units);
@@ -142,6 +141,7 @@ impl Parser<'_> {
     unsafe fn container(&mut self, parent: *mut JsonValue, object: bool, depth: u32) -> Option<()> {
         let close = if object { b'}' } else { b']' } as u16;
         let mut tail = &raw mut (*parent).first;
+        let mut count = 0;
         self.cursor = self.cursor.add(1);
         self.skip_space();
         if *self.cursor != close {
@@ -157,11 +157,12 @@ impl Parser<'_> {
                         return None;
                     }
                     self.cursor = self.cursor.add(1);
+                    self.skip_space();
                 }
                 let child = self.value(name, depth + 1)?;
                 *tail = child;
                 tail = &raw mut (*child).next;
-                (*parent).count += 1;
+                count += 1;
                 self.skip_space();
                 if *self.cursor == close {
                     break;
@@ -173,6 +174,7 @@ impl Parser<'_> {
                 self.skip_space();
             }
         }
+        (*parent).count = count;
         self.cursor = self.cursor.add(1);
         Some(())
     }
@@ -277,6 +279,7 @@ unsafe fn parse_in(arena: &mut Arena, bytes: *const u8, wide: *const u16, length
         input.add(units).write_bytes(0, PADDING);
         let cursor = input.add(usize::from(*input == 0xfeff));
         let mut parser = Parser { cursor, arena, remaining: MAX_NODES };
+        parser.skip_space();
         if let Some(root) = parser.value(null(), 1) {
             parser.skip_space();
             if *parser.cursor == 0 {

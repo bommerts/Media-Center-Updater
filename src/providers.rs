@@ -21,80 +21,104 @@ fn is_digit(ch: u16) -> bool {
 
 #[inline]
 fn is_alnum(ch: u16) -> bool {
-    is_digit(ch) || is_alpha(ch)
+    is_digit(ch) || (ch | 32).wrapping_sub(b'a' as u16) < 26
 }
 
-// Accept two to four signed-32-bit-sized decimal components. A build
-// suffix must be valid in full but never affects ordering.
-#[cfg_attr(feature = "harness", no_mangle)]
-pub(crate) unsafe extern "system" fn version_parse(mut p: *const u16, out: *mut Version) -> bool {
-    if p.is_null() || out.is_null() {
-        return false;
+// A suffix starts with an ASCII letter or digit. Later characters can
+// also be a dot or hyphen. Check it without repeated character conversions.
+const SUFFIX: [bool; 128] = {
+    let mut allowed = [false; 128];
+    let mut i = 0;
+    while i < allowed.len() {
+        allowed[i] = (i as u8).is_ascii_alphanumeric() || i == b'.' as usize || i == b'-' as usize;
+        i += 1;
     }
+    allowed
+};
+
+#[inline(always)]
+unsafe fn component(cursor: &mut *const u16) -> Option<i32> {
+    let mut p = *cursor;
+    let first = (*p).wrapping_sub(b'0' as u16);
+    if first > 9 {
+        return None;
+    }
+    let mut value = first as u64;
+    loop {
+        p = p.add(1);
+        let digit = (*p).wrapping_sub(b'0' as u16);
+        if digit > 9 {
+            *cursor = p;
+            return Some(value as i32);
+        }
+        value = value * 10 + digit as u64;
+        if value > i32::MAX as u64 {
+            return None;
+        }
+    }
+}
+
+unsafe fn parse_version(mut p: *const u16) -> Option<Version> {
     while is_space(*p) {
         p = p.add(1);
     }
     if *p == b'v' as u16 {
         p = p.add(1);
     }
-    let mut part = [0; 4];
-    for (i, slot) in part.iter_mut().enumerate() {
-        let digit = (*p).wrapping_sub(b'0' as u16);
-        if digit > 9 {
-            return false;
-        }
-        let mut value = digit as u64;
+    // Major and minor are required. Missing build and revision compare as zero.
+    let major = component(&mut p)?;
+    if *p != b'.' as u16 {
+        return None;
+    }
+    p = p.add(1);
+    let minor = component(&mut p)?;
+    let mut part = [major, minor, 0, 0];
+    if *p == b'.' as u16 {
         p = p.add(1);
-        while is_digit(*p) {
-            value = value * 10 + (*p - b'0' as u16) as u64;
-            if value > i32::MAX as u64 {
-                return false;
-            }
+        part[2] = component(&mut p)?;
+        if *p == b'.' as u16 {
             p = p.add(1);
+            part[3] = component(&mut p)?;
         }
-        *slot = value as i32;
-        if *p != b'.' as u16 {
-            if i == 0 {
-                return false;
-            }
-            break;
-        }
-        if i == 3 {
-            return false;
-        }
-        p = p.add(1);
     }
     if *p == b'-' as u16 || *p == b'+' as u16 {
         p = p.add(1);
         if !is_alnum(*p) {
-            return false;
+            return None;
         }
         p = p.add(1);
-        while is_alnum(*p) || *p == b'.' as u16 || *p == b'-' as u16 {
+        while SUFFIX.get(*p as usize) == Some(&true) {
             p = p.add(1);
         }
     }
     while is_space(*p) {
         p = p.add(1);
     }
-    if *p != 0 {
+    (*p == 0).then_some(Version { part })
+}
+
+#[cfg_attr(feature = "harness", no_mangle)]
+pub(crate) unsafe extern "system" fn version_parse(p: *const u16, out: *mut Version) -> bool {
+    if p.is_null() || out.is_null() {
         return false;
     }
-    out.write(Version { part });
+    let Some(version) = parse_version(p) else { return false };
+    out.write(version);
     true
 }
 
 #[cfg_attr(feature = "harness", no_mangle)]
 #[cfg_attr(not(feature = "harness"), inline)]
 pub(crate) unsafe extern "system" fn version_compare(a: *const Version, b: *const Version) -> i32 {
-    (*a).part.cmp(&(*b).part) as i32
+    let [a, b] = [&(*a).part, &(*b).part];
+    a[0].cmp(&b[0]).then_with(|| a[1].cmp(&b[1])).then_with(|| a[2].cmp(&b[2])).then_with(|| a[3].cmp(&b[3])) as i32
 }
 
 unsafe fn compare_versions(left: *const u16, right: *const u16, comparison: *mut i32, err: *mut Err) -> bool {
     let mut a: Version = zeroed();
     let mut b: Version = zeroed();
     if !version_parse(left, &raw mut a) || !version_parse(right, &raw mut b) {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("A version could not be compared safely."))]);
+        return report_error(err, ERR_PROVIDER, "A version could not be compared safely.");
     }
     *comparison = version_compare(&raw mut a, &raw mut b);
     true
@@ -115,16 +139,20 @@ unsafe fn require_success(status: i32, err: *mut Err) -> bool {
         return true;
     }
     if (300..400).contains(&status) {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("The application address redirected. Enter its direct address; credentials are not forwarded to redirects."))]);
+        return report_error(err, ERR_PROVIDER, "The application address redirected. Enter its direct address; credentials are not forwarded to redirects.");
     }
     if (status == 401) || (status == 403) {
         return report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!("Access was denied. Check the API key or wait for the publisher's request limit to reset."))],
+            "Access was denied. Check the API key or wait for the publisher's request limit to reset.",
         );
     }
-    report_error(err, ERR_PROVIDER, &[Text(w!("The update service returned HTTP ")), Number(status), Text(w!("."))])
+    report_error_fmt(
+        err,
+        ERR_PROVIDER,
+        &[Text(w!("The update service returned HTTP ")), Number(status), Text(w!("."))],
+    )
 }
 
 // Only the value comes from a setting. Reject control characters before
@@ -132,7 +160,7 @@ unsafe fn require_success(status: i32, err: *mut Err) -> bool {
 unsafe fn header_line(dst: &mut [u16], name: &[u8], value: &[u16], err: *mut Err) -> bool {
     let end = name.len() + value.len() + 2;
     if end + 3 > dst.len() || value.iter().any(|&ch| matches!(ch, 0..=31 | 127..=159)) {
-        return report_error(err, ERR_OTHER, &[Text(w!("The request could not be built."))]);
+        return report_error(err, ERR_OTHER, "The request could not be built.");
     }
     for (unit, &byte) in dst.iter_mut().zip(name) {
         *unit = byte as u16;
@@ -152,22 +180,25 @@ unsafe fn get_json(
     err: *mut Err,
 ) -> bool {
     let mut request: HttpRequest = zeroed();
-    let mut response: HttpResponse = zeroed();
+    let mut response = core::mem::MaybeUninit::<HttpResponse>::uninit();
     *doc = null_mut();
     request.url = url;
     request.timeout_ms = 30000;
     request.headers = headers;
-    if !send_request(providers, &raw mut request, &raw mut response, err) {
+    if !send_request(providers, &raw mut request, response.as_mut_ptr(), err) {
         return false;
     }
+    // The HTTP sender owns the output buffer and initializes the whole
+    // response on success, including the (usually unused) redirect URL.
+    let response = response.assume_init_mut();
     let mut ok: bool = require_success(response.status, err);
     if ok {
         *doc = json_parse_utf8(response.body, response.body_length);
         if (*doc).is_null() {
-            ok = report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            ok = report_error(err, ERR_OTHER, "The response was not understood.");
         }
     }
-    http_response_free(&raw mut response);
+    http_response_free(response);
     ok
 }
 
@@ -190,24 +221,32 @@ unsafe fn failure_message(err: *const Err) -> *const u16 {
 }
 
 #[inline(never)]
+unsafe fn result_message(
+    out: *mut UpdateResult,
+    id: i32,
+    state: i32,
+    installed: *const u16,
+    available: *const u16,
+    message: &str,
+) {
+    result_set(out, id, state, installed, available, w!(""));
+    write_message((*out).message.as_mut_ptr(), MSGN, message);
+}
+
+#[inline(never)]
 unsafe fn failure(id: i32, err: *const Err, out: *mut UpdateResult) {
     result_set(out, id, STATE_ERROR, w!(""), w!(""), failure_message(err));
 }
 
 #[inline(never)]
-unsafe fn is_hex(mut text: *const u16, length: usize) -> bool {
-    if wide_len(text) != length {
-        return false;
-    }
-    while *text != 0 {
-        if (!is_digit(*text) && !((*text >= b'a' as u16) && (*text <= b'f' as u16)))
-            && !((*text >= b'A' as u16) && (*text <= b'F' as u16))
-        {
+pub(crate) unsafe fn is_hex(text: *const u16, length: usize) -> bool {
+    for i in 0..length {
+        let ch = *text.add(i);
+        if !is_digit(ch) && (ch | 32).wrapping_sub(b'a' as u16) >= 6 {
             return false;
         }
-        text = text.add(1);
     }
-    true
+    *text.add(length) == 0
 }
 
 const ARR_HEADER: usize = KEYN + 128;
@@ -226,9 +265,7 @@ unsafe fn arr_connection(
         report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!(
-                "Enter an HTTP or HTTPS application address without embedded credentials, a query, or a fragment."
-            ))],
+            "Enter an HTTP or HTTPS application address without embedded credentials, a query, or a fragment.",
         );
         return None;
     };
@@ -261,7 +298,7 @@ unsafe fn endpoint(address: &mut [u16; URLN], prefix: usize, relative: *const u1
     // Suffixes are constant API paths or formatted numeric command identifiers.
     let len = wide_len(relative);
     if len >= URLN - prefix {
-        return report_error(err, ERR_OTHER, &[Text(w!("The address could not be built."))]);
+        return report_error(err, ERR_OTHER, "The address could not be built.");
     }
     core::ptr::copy_nonoverlapping(relative, address.as_mut_ptr().add(prefix), len + 1);
     true
@@ -285,7 +322,7 @@ unsafe fn check_arr(
     };
     'work: {
         if headers.0[0] == 0 {
-            result_set(out, (*settings).id, STATE_NEEDS_SETUP, w!(""), w!(""), w!("This application's API key was not found automatically. In Settings, choose Retrieve API keys, or copy its key from the application's Settings > General > Security page."));
+            result_message(out, (*settings).id, STATE_NEEDS_SETUP, w!(""), w!(""), "This application's API key was not found automatically. In Settings, choose Retrieve API keys, or copy its key from the application's Settings > General > Security page.");
             ok = true;
             break 'work;
         }
@@ -296,18 +333,14 @@ unsafe fn check_arr(
         }
         let installed: *const u16 = json_text((*status).root, w!("version"));
         if (wide_len(installed) >= VERN) || !version_parse(installed, &raw mut parsed) {
-            report_error(
-                err,
-                ERR_PROVIDER,
-                &[Text(w!("The application returned an unrecognized installed version."))],
-            );
+            report_error(err, ERR_PROVIDER, "The application returned an unrecognized installed version.");
             break 'work;
         }
         let mechanism: *const u16 = json_text((*status).root, w!("packageUpdateMechanism"));
         if json_is_true((*status).root, w!("isDocker"))
             || (((*mechanism != 0) && !str_ieq(mechanism, w!("builtIn"))) && (wide_cmp(mechanism, w!("0")) != 0))
         {
-            result_set(out, (*settings).id, STATE_NEEDS_SETUP, installed, w!(""), w!("This installation uses an external package or container updater. Its installation is left unchanged."));
+            result_message(out, (*settings).id, STATE_NEEDS_SETUP, installed, w!(""), "This installation uses an external package or container updater. Its installation is left unchanged.");
             ok = true;
             break 'work;
         }
@@ -317,7 +350,7 @@ unsafe fn check_arr(
             break 'work;
         }
         if (*(*updates).root).kind != JSON_ARRAY {
-            report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
         let mut available: *const JsonValue = null();
@@ -345,13 +378,13 @@ unsafe fn check_arr(
         let version: *const u16 = json_text(available, w!("version"));
         let mut latest: Version = zeroed();
         if (wide_len(version) >= VERN) || !version_parse(version, &raw mut latest) {
-            report_error(err, ERR_PROVIDER, &[Text(w!("The application returned an unrecognized version."))]);
+            report_error(err, ERR_PROVIDER, "The application returned an unrecognized version.");
             break 'work;
         }
         let newer: bool = version_compare(&raw mut latest, &raw mut parsed) > 0;
         let installable: bool = json_is_true(available, w!("installable")) && newer;
         if newer && !installable {
-            result_set(out, (*settings).id, STATE_NEEDS_SETUP, installed, version, w!("A newer version exists, but the application's update service says it cannot be installed automatically. Check System > Updates in the application."));
+            result_message(out, (*settings).id, STATE_NEEDS_SETUP, installed, version, "A newer version exists, but the application's update service says it cannot be installed automatically. Check System > Updates in the application.");
         } else {
             result_set(
                 out,
@@ -395,7 +428,7 @@ unsafe fn install_arr(
     };
     'work: {
         if headers.0[0] == 0 {
-            return report_error(err, ERR_PROVIDER, &[Text(w!("The application's API key is missing."))]);
+            return report_error(err, ERR_PROVIDER, "The application's API key is missing.");
         }
         if !endpoint(&mut address, prefix, w!("api/v3/command"), err) {
             break 'work;
@@ -417,7 +450,7 @@ unsafe fn install_arr(
         headers.0[header_length] = 0;
         command = json_parse_utf8(response.body, response.body_length);
         if command.is_null() || !json_int(json_get((*command).root, w!("id")), &raw mut command_id) {
-            report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
         // A successful POST only accepts work. The server restart and running version prove completion.
@@ -425,7 +458,7 @@ unsafe fn install_arr(
         let poll_deadline: u64 = GetTickCount64() + ((5 * 60) * 1000) as u64;
         while GetTickCount64() < poll_deadline {
             if (GetTickCount64() + 5000) >= deadline {
-                report_error(err, ERR_TIMEOUT, &[Text(w!("The update took too long."))]);
+                report_error(err, ERR_TIMEOUT, "The update took too long.");
                 break 'work;
             }
             Sleep(5000);
@@ -451,10 +484,10 @@ unsafe fn install_arr(
                         VERN,
                         json_text((*status).root, w!("version")),
                     );
-                    str_copy(
+                    write_message(
                         (&raw mut (*out).message).cast::<u16>(),
                         MSGN,
-                        w!("Update installed and the running application responded with the new version."),
+                        "Update installed and the running application responded with the new version.",
                     );
                     json_free(status);
                     ok = true;
@@ -471,10 +504,10 @@ unsafe fn install_arr(
             json_free(running);
             if failed {
                 (*out).state = STATE_ERROR;
-                str_copy(
+                write_message(
                     (&raw mut (*out).message).cast::<u16>(),
                     MSGN,
-                    w!("The application's updater failed. Check its System > Logs page for details."),
+                    "The application's updater failed. Check its System > Logs page for details.",
                 );
                 ok = true;
                 break 'work;
@@ -485,7 +518,7 @@ unsafe fn install_arr(
             }
         }
         (*out).state = STATE_ERROR;
-        str_copy((&raw mut (*out).message).cast::<u16>(), MSGN, w!("The update was requested, but the new running version was not verified within five minutes. It may still be applying. Check the application before retrying."));
+        write_message((&raw mut (*out).message).cast::<u16>(), MSGN, "The update was requested, but the new running version was not verified within five minutes. It may still be applying. Check the application before retrying.");
         ok = true;
     }
     json_free(command);
@@ -543,9 +576,7 @@ unsafe fn read_pending(id: i32, out: *mut Pending, err: *mut Err) -> i32 {
         report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!(
-                "A previous installer record is invalid. Automatic updates are paused until its state is reviewed."
-            ))],
+            "A previous installer record is invalid. Automatic updates are paused until its state is reviewed.",
         );
         return -1;
     }
@@ -600,7 +631,7 @@ unsafe fn read_installation_entry(
         report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!("The application's registered installation directory is not an absolute path."))],
+            "The application's registered installation directory is not an absolute path.",
         );
         return -1;
     }
@@ -704,39 +735,16 @@ unsafe fn find_installation(id: i32, out: *mut Installation, err: *mut Err) -> i
 }
 
 unsafe fn validate_download_url(id: i32, text: *const u16, err: *mut Err) -> bool {
-    let prefix: *const u16 = if id == APP_PLEX {
-        w!("https://downloads.plex.tv/plex-media-server-new/")
-    } else {
-        if id == APP_SABNZBD {
-            w!("https://github.com/sabnzbd/sabnzbd/releases/download/")
-        } else {
-            if id == APP_PULSARR {
-                w!("https://github.com/jamcalli/Pulsarr/releases/download/")
-            } else {
-                null()
-            }
-        }
+    let prefix = match id {
+        APP_PLEX => w!("https://downloads.plex.tv/plex-media-server-new/"),
+        APP_SABNZBD => w!("https://github.com/sabnzbd/sabnzbd/releases/download/"),
+        APP_PULSARR => w!("https://github.com/jamcalli/Pulsarr/releases/download/"),
+        _ => return report_error(err, ERR_PROVIDER, "Unsupported Windows installer."),
     };
-    if prefix.is_null() {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("Unsupported Windows installer."))]);
-    }
-    let url: *mut Url = xmalloc::<Url>(size_of::<Url>());
-    let parsed: bool = url_parse(text, url);
-    // Path tricks such as "/../" could leave the publisher's folder while still matching the prefix.
-    let ok: bool = (((((parsed && (wide_cmp((&raw const (*url).scheme).cast::<u16>(), w!("https")) == 0))
-        && ((*url).userinfo[0] == 0))
-        && str_istarts(text, prefix))
-        && str_iends((&raw const (*url).path).cast::<u16>(), w!(".exe")))
-        && wide_contains((&raw const (*url).path).cast::<u16>(), w!("/.")).is_null())
-        && wide_find((&raw const (*url).path).cast::<u16>(), b'%' as u16).is_null();
-    release(url);
-    if !parsed {
-        return report_error(err, ERR_OTHER, &[Text(w!("The release address was not understood."))]);
-    }
-    if ok {
-        true
-    } else {
-        report_error(err, ERR_PROVIDER, &[Text(w!("The release contained an unsupported installer URL."))])
+    match installer_address(text, prefix, w!(".exe")) {
+        Some(true) => true,
+        Some(false) => report_error(err, ERR_PROVIDER, "The release contained an unsupported installer URL."),
+        None => report_error(err, ERR_OTHER, "The release address was not understood."),
     }
 }
 
@@ -791,13 +799,13 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
                 pending_path(id, path.as_mut_ptr(), PATHN);
                 DeleteFileW(path.as_ptr());
             } else {
-                result_set(out, id, STATE_NEEDS_SETUP, if found != 0 { (&raw mut (*install).version).cast::<u16>() } else { w!("") }, (&raw const (*pending).version).cast::<u16>(), w!("A previous installer is running or its outcome is unverified. Automatic retries are paused to avoid overlapping installations. Check the application and its installer log."));
+                result_message(out, id, STATE_NEEDS_SETUP, if found != 0 { (&raw mut (*install).version).cast::<u16>() } else { w!("") }, (&raw const (*pending).version).cast::<u16>(), "A previous installer is running or its outcome is unverified. Automatic retries are paused to avoid overlapping installations. Check the application and its installer log.");
                 ok = true;
                 break 'work;
             }
         }
         if found == 0 {
-            result_set(out, id, STATE_NOT_INSTALLED, w!(""), w!(""), w!("No supported native Windows installation was found. Docker and source installations are not changed."));
+            result_message(out, id, STATE_NOT_INSTALLED, w!(""), w!(""), "No supported native Windows installation was found. Docker and source installations are not changed.");
             ok = true;
             break 'work;
         }
@@ -835,16 +843,12 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             file_is_64bit_program((&raw const (*install).executable).cast::<u16>())
         };
         if bits < 0 {
-            report_error(
-                err,
-                ERR_PROVIDER,
-                &[Text(w!("The installed application is not a recognized Windows executable."))],
-            );
+            report_error(err, ERR_PROVIDER, "The installed application is not a recognized Windows executable.");
             break 'work;
         }
         if (id == APP_SABNZBD) && (bits == 0) {
             {
-                result_set(out, id, STATE_NEEDS_SETUP, (&raw const (*install).version).cast(), w!(""), w!("SABnzbd's current Windows installer is 64-bit. Migrate this 32-bit installation manually first."));
+                result_message(out, id, STATE_NEEDS_SETUP, (&raw const (*install).version).cast(), w!(""), "SABnzbd's current Windows installer is 64-bit. Migrate this 32-bit installation manually first.");
                 ok = true;
                 break 'work;
             };
@@ -874,7 +878,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             let releases: *const JsonValue =
                 json_get(json_get(json_get((*feed).root, w!("computer")), w!("Windows")), w!("releases"));
             if releases.is_null() || ((*releases).kind != JSON_ARRAY) {
-                report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+                report_error(err, ERR_OTHER, "The response was not understood.");
                 break 'work;
             }
             let build: *const u16 = if bits != 0 { w!("windows-x86_64") } else { w!("windows-x86") };
@@ -906,11 +910,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             url = json_string(release, w!("url"));
             digest = json_string(release, w!("checksum"));
             if !is_hex(digest, 40) {
-                report_error(
-                    err,
-                    ERR_PROVIDER,
-                    &[Text(w!("The official Plex feed did not provide a valid checksum."))],
-                );
+                report_error(err, ERR_PROVIDER, "The official Plex feed did not provide a valid checksum.");
                 break 'work;
             }
         } else {
@@ -937,15 +937,11 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
                 || assets.is_null())
                 || ((*assets).kind != JSON_ARRAY)
             {
-                report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+                report_error(err, ERR_OTHER, "The response was not understood.");
                 break 'work;
             }
             if ((*prerelease).kind == JSON_TRUE) || ((*draft).kind == JSON_TRUE) {
-                report_error(
-                    err,
-                    ERR_PROVIDER,
-                    &[Text(w!("The release feed did not return a stable published release."))],
-                );
+                report_error(err, ERR_PROVIDER, "The release feed did not return a stable published release.");
                 break 'work;
             }
             version = json_string((*feed).root, w!("tag_name"));
@@ -953,7 +949,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
                 version = version.add(1);
             }
             if wide_len_bounded(version, VERN) == VERN {
-                report_error(err, ERR_PROVIDER, &[Text(w!("The published version is too long."))]);
+                report_error(err, ERR_PROVIDER, "The published version is too long.");
                 break 'work;
             }
             if id == APP_SABNZBD {
@@ -980,11 +976,7 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
                 }
             }
             if asset.is_null() {
-                report_error(
-                    err,
-                    ERR_PROVIDER,
-                    &[Text(w!("The latest stable release has no supported Windows installer."))],
-                );
+                report_error(err, ERR_PROVIDER, "The latest stable release has no supported Windows installer.");
                 break 'work;
             }
             url = json_string(asset, w!("browser_download_url"));
@@ -993,23 +985,21 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
                 report_error(
                     err,
                     ERR_PROVIDER,
-                    &[Text(w!(
-                        "The official release did not provide a SHA-256 digest. Installation was disabled."
-                    ))],
+                    "The official release did not provide a SHA-256 digest. Installation was disabled.",
                 );
                 break 'work;
             }
             digest = published.add(7);
         }
         if wide_len_bounded(url, URLN) == URLN {
-            report_error(err, ERR_PROVIDER, &[Text(w!("The installer address is too long."))]);
+            report_error(err, ERR_PROVIDER, "The installer address is too long.");
             break 'work;
         }
         if !validate_download_url(id, url, err) {
             break 'work;
         }
         if (wide_len_bounded(version, VERN) == VERN) || !version_parse(version, &raw mut available) {
-            report_error(err, ERR_PROVIDER, &[Text(w!("The published version could not be compared safely."))]);
+            report_error(err, ERR_PROVIDER, "The published version could not be compared safely.");
             break 'work;
         }
         let newer: bool = version_compare(&raw mut available, &raw mut installed) > 0;
@@ -1018,7 +1008,14 @@ unsafe fn check_installer(providers: *mut Providers, id: i32, out: *mut UpdateRe
             && ((available.part[0] < 1) || ((available.part[0] == 1) && (available.part[1] < 43)))
         {
             {
-                result_set(out, id, STATE_NEEDS_SETUP, (&raw const (*install).version).cast(), version, w!("This older Plex installer requires a manual upgrade. Current 64-bit releases are supported."));
+                result_message(
+                    out,
+                    id,
+                    STATE_NEEDS_SETUP,
+                    (&raw const (*install).version).cast(),
+                    version,
+                    "This older Plex installer requires a manual upgrade. Current 64-bit releases are supported.",
+                );
                 ok = true;
                 break 'work;
             };
@@ -1080,11 +1077,11 @@ unsafe fn download(
             );
             finished = true;
             if status == HTTP_E_TOO_LARGE {
-                report_error(err, ERR_PROVIDER, &[Text(w!("The installer exceeded the download size limit."))]);
+                report_error(err, ERR_PROVIDER, "The installer exceeded the download size limit.");
             } else if !http_check(status, err) {
             } else if (response.status >= 300) && (response.status < 400) {
                 if response.location[0] == 0 {
-                    report_error(err, ERR_PROVIDER, &[Text(w!("The download redirect had no destination."))]);
+                    report_error(err, ERR_PROVIDER, "The download redirect had no destination.");
                 } else if ((((!url_parse(text, current)
                     || !url_resolve(current, (&raw const response.location).cast::<u16>(), next))
                     || (wide_cmp((&raw const (*next).scheme).cast::<u16>(), w!("https")) != 0))
@@ -1096,7 +1093,7 @@ unsafe fn download(
                     report_error(
                         err,
                         ERR_PROVIDER,
-                        &[Text(w!("The publisher redirected the download to an unsupported destination."))],
+                        "The publisher redirected the download to an unsupported destination.",
                     );
                 } else {
                     finished = false;
@@ -1112,7 +1109,7 @@ unsafe fn download(
         }
     }
     if !finished {
-        report_error(err, ERR_PROVIDER, &[Text(w!("The download exceeded the redirect limit."))]);
+        report_error(err, ERR_PROVIDER, "The download exceeded the redirect limit.");
     }
     release(text);
     release(current);
@@ -1124,13 +1121,13 @@ unsafe fn verify_download(id: i32, file: *const u16, expected: *const u16, err: 
     let mut hash: [u16; 80] = [0; 80];
     let mut signer: [u16; 256] = [0; 256];
     if !file_hash(file, if id == APP_PLEX { HASH_SHA1 } else { HASH_SHA256 }, hash.as_mut_ptr(), 80) {
-        return report_error(err, ERR_OTHER, &[Text(w!("The download could not be read."))]);
+        return report_error(err, ERR_OTHER, "The download could not be read.");
     }
     if !str_ieq(hash.as_ptr(), expected) {
         return report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!("The downloaded installer did not match the official checksum. It was not run."))],
+            "The downloaded installer did not match the official checksum. It was not run.",
         );
     }
     // Plex's feed provides SHA-1 only. Also require a trusted Authenticode chain and Plex publisher.
@@ -1139,7 +1136,7 @@ unsafe fn verify_download(id: i32, file: *const u16, expected: *const u16, err: 
             return report_error(
                 err,
                 ERR_PROVIDER,
-                &[Text(w!("The Plex installer did not pass Windows signature verification. It was not run."))],
+                "The Plex installer did not pass Windows signature verification. It was not run.",
             );
         }
         if ((wide_cmp(signer.as_ptr(), w!("Plex, Inc.")) != 0) && (wide_cmp(signer.as_ptr(), w!("Plex Inc.")) != 0))
@@ -1148,9 +1145,7 @@ unsafe fn verify_download(id: i32, file: *const u16, expected: *const u16, err: 
             return report_error(
                 err,
                 ERR_PROVIDER,
-                &[Text(w!(
-                    "The installer signature was not issued to the expected Plex publisher. It was not run."
-                ))],
+                "The installer signature was not issued to the expected Plex publisher. It was not run.",
             );
         }
     }
@@ -1192,19 +1187,19 @@ unsafe fn get_running_application(
         return true;
     }
     if matches > 1 {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("Multiple application instances are running. Automatic installation is disabled to preserve their separate settings."))]);
+        return report_error(err, ERR_PROVIDER, "Multiple application instances are running. Automatic installation is disabled to preserve their separate settings.");
     }
     if !proc_image_path(ids[0], path.as_mut_ptr(), PATHN) {
-        return report_error(err, ERR_OTHER, &[Text(w!("The running application could not be inspected."))]);
+        return report_error(err, ERR_OTHER, "The running application could not be inspected.");
     }
     if !str_ieq(path.as_ptr(), executable) {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("The running application does not match its Windows installation. Close the separate copy before updating."))]);
+        return report_error(err, ERR_PROVIDER, "The running application does not match its Windows installation. Close the separate copy before updating.");
     }
     *restart_token = proc_restart_token(ids[0]);
     if (*restart_token).is_null() {
         let error: u32 = GetLastError();
         if error != 0 {
-            return report_error(
+            return report_error_fmt(
                 err,
                 ERR_PROVIDER,
                 &[
@@ -1217,9 +1212,7 @@ unsafe fn get_running_application(
         return report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!(
-                "The app cannot be restarted as a standard user in this Windows session. Close it before updating."
-            ))],
+            "The app cannot be restarted as a standard user in this Windows session. Close it before updating.",
         );
     }
     // Preserve command-line configuration such as SABnzbd's custom data-file argument.
@@ -1231,16 +1224,14 @@ unsafe fn get_running_application(
         return report_error(
             err,
             ERR_PROVIDER,
-            &[Text(w!(
-                "The running application's launch options could not be preserved. Close it before updating."
-            ))],
+            "The running application's launch options could not be preserved. Close it before updating.",
         );
     }
     let mut total: i32 = 0;
     let split: *mut *mut u16 = proc_split_command_line(line, &raw mut total);
     release(line);
     if split.is_null() {
-        return report_error(err, ERR_PROVIDER, &[Text(w!("The application's launch options could not be read."))]);
+        return report_error(err, ERR_PROVIDER, "The application's launch options could not be read.");
     }
     for i in 1..total {
         let option: bool = (wide_cmp(*split.add(i as usize), w!("-f")) == 0)
@@ -1250,7 +1241,7 @@ unsafe fn get_running_application(
                 && !path_is_absolute((*split.add(i as usize)).add(14)))
         {
             LocalFree(split.cast::<void>());
-            return report_error(err, ERR_PROVIDER, &[Text(w!("The application uses a relative configuration path. Close it before updating so its settings are not changed by a restart."))]);
+            return report_error(err, ERR_PROVIDER, "The application uses a relative configuration path. Close it before updating so its settings are not changed by a restart.");
         }
     }
     *arguments = split;
@@ -1285,10 +1276,10 @@ pub(crate) unsafe extern "system" fn providers_install_ready(
     if provider_check_usage(providers.cast::<void>(), settings, GetTickCount64() + 30000, &raw mut usage) != CALL_OK
     {
         usage.state = USAGE_UNKNOWN;
-        str_copy(
+        write_message(
             (&raw mut usage.message).cast::<u16>(),
             MSGN,
-            w!("The final activity check did not finish in time."),
+            "The final activity check did not finish in time.",
         );
     }
     if usage.state == USAGE_IDLE {
@@ -1379,13 +1370,13 @@ unsafe fn install_windows(
             break 'work;
         }
         if found == 0 {
-            report_error(err, ERR_PROVIDER, &[Text(w!("The Windows installation was removed before updating."))]);
+            report_error(err, ERR_PROVIDER, "The Windows installation was removed before updating.");
             break 'work;
         }
         app_data_directory(base.as_mut_ptr(), PATHN);
         path_join(folder.as_mut_ptr(), PATHN, base.as_ptr(), w!("Downloads"));
         if !dir_create(folder.as_ptr()) {
-            report_error(err, ERR_ACCESS, &[Text(w!("The download folder could not be created."))]);
+            report_error(err, ERR_ACCESS, "The download folder could not be created.");
             break 'work;
         }
         new_guid_text(guid.as_mut_ptr(), 40);
@@ -1417,9 +1408,7 @@ unsafe fn install_windows(
             report_error(
                 err,
                 ERR_PROVIDER,
-                &[Text(w!(
-                    "The service is changing state or cannot be checked. Try again when it is running or stopped."
-                ))],
+                "The service is changing state or cannot be checked. Try again when it is running or stopped.",
             );
             break 'work;
         }
@@ -1440,7 +1429,7 @@ unsafe fn install_windows(
         if service_was_running && (id == APP_SABNZBD) {
             let mut ids: [u32; 2] = [0; 2];
             if proc_find(process_name, ids.as_mut_ptr(), 2) > 1 {
-                report_error(err, ERR_PROVIDER, &[Text(w!("Multiple SABnzbd instances are running. Automatic installation is disabled to preserve their separate settings."))]);
+                report_error(err, ERR_PROVIDER, "Multiple SABnzbd instances are running. Automatic installation is disabled to preserve their separate settings.");
                 break 'work;
             }
         }
@@ -1466,7 +1455,7 @@ unsafe fn install_windows(
                 // Preserve the existing service and firewall choices on unattended upgrades.
                 arguments[6] = w!("/COMPONENTS=main,service");
                 if !(*install).has_tasks {
-                    report_error(err, ERR_PROVIDER, &[Text(w!("Pulsarr's saved installation options could not be read. Run its current installer once interactively before enabling automatic updates."))]);
+                    report_error(err, ERR_PROVIDER, "Pulsarr's saved installation options could not be read. Run its current installer once interactively before enabling automatic updates.");
                     break 'work;
                 }
                 let mut list: [u16; 1024] = [0; 1024];
@@ -1513,7 +1502,7 @@ unsafe fn install_windows(
             // so stop the service and wait until Windows reports it stopped before running Setup.
             let stop_error: u32 = service_stop(service_name);
             if stop_error != 0 {
-                report_error(
+                report_error_fmt(
                     err,
                     ERR_PROVIDER,
                     &[
@@ -1526,7 +1515,7 @@ unsafe fn install_windows(
             }
             stopped_service = true;
             if !service_wait_state(service_name, SERVICE_STOPPED, 60000, 250) {
-                report_error(err, ERR_PROVIDER, &[Text(w!("The application's Windows service did not finish stopping within a minute. Nothing was installed."))]);
+                report_error(err, ERR_PROVIDER, "The application's Windows service did not finish stopping within a minute. Nothing was installed.");
                 break 'work;
             }
         }
@@ -1549,7 +1538,7 @@ unsafe fn install_windows(
             release(utf8);
             sb_free(&raw mut record);
             if !written {
-                report_error(err, ERR_ACCESS, &[Text(w!("The installer record could not be written."))]);
+                report_error(err, ERR_ACCESS, "The installer record could not be written.");
                 break 'work;
             }
         }
@@ -1570,18 +1559,22 @@ unsafe fn install_windows(
         }
         if status == PROC_TIMED_OUT {
             // The record stays in place across restarts until the new version is verified.
-            report_error(err, ERR_PROVIDER, &[Text(w!("The installer is still running after fifteen minutes. Other installs will wait for it to finish."))]);
+            report_error(
+                err,
+                ERR_PROVIDER,
+                "The installer is still running after fifteen minutes. Other installs will wait for it to finish.",
+            );
             break 'work;
         }
         installer_running = false;
         // A completed installer can be retried after a reported error, and one that never started changed nothing.
         DeleteFileW(pending.as_ptr());
         if status != PROC_OK {
-            report_error(err, ERR_OTHER, &[Text(w!("Windows could not start the installer."))]);
+            report_error(err, ERR_OTHER, "Windows could not start the installer.");
             break 'work;
         }
         if (exit_code != 0) && (exit_code != 3010) {
-            report_error(
+            report_error_fmt(
                 err,
                 ERR_PROVIDER,
                 &[
@@ -1650,7 +1643,7 @@ unsafe fn install_windows(
                         ],
                     );
                 } else {
-                    str_copy(message.as_mut_ptr(), MSGN, w!("Update installed. Windows could not restart the app with standard permissions. Open it manually."));
+                    write_message(message.as_mut_ptr(), MSGN, "Update installed. Windows could not restart the app with standard permissions. Open it manually.");
                 }
                 {
                     finish_setup(out, STATE_ERROR, (&raw const (*after).version).cast::<u16>(), message.as_ptr());
@@ -1788,16 +1781,16 @@ unsafe fn check_plex_usage(providers: *mut Providers, out: *mut UsageResult, err
         }
         let mut streams: i32 = 0;
         if (response.status == 401) || (response.status == 403) {
-            ok = report_error(err, ERR_PROVIDER, &[Text(w!("Plex did not allow the check. Make sure Plex Media Server is signed in on this PC under the same Windows account."))]);
+            ok = report_error(err, ERR_PROVIDER, "Plex did not allow the check. Make sure Plex Media Server is signed in on this PC under the same Windows account.");
         } else {
             ok = require_success(response.status, err);
         }
         if ok {
             let body: *mut JsonDoc = json_parse_utf8(response.body, response.body_length);
             if body.is_null() {
-                ok = report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+                ok = report_error(err, ERR_OTHER, "The response was not understood.");
             } else if !count_plex_sessions((*body).root, &raw mut streams) {
-                ok = report_error(err, ERR_PROVIDER, &[Text(w!("Plex returned an unexpected response."))]);
+                ok = report_error(err, ERR_PROVIDER, "Plex returned an unexpected response.");
             }
 
             json_free(body);
@@ -1805,15 +1798,15 @@ unsafe fn check_plex_usage(providers: *mut Providers, out: *mut UsageResult, err
         http_response_free(&raw mut response);
         if ok {
             if streams == 1 {
-                usage_set(out, USAGE_IN_USE, &[Text(w!("Plex is streaming 1 item."))]);
+                usage_set(out, USAGE_IN_USE, "Plex is streaming 1 item.");
             } else if streams > 0 {
-                usage_set(
+                usage_set_fmt(
                     out,
                     USAGE_IN_USE,
                     &[Text(w!("Plex is streaming ")), Number(streams), Text(w!(" items."))],
                 );
             } else {
-                usage_set(out, USAGE_IDLE, &[Text(w!("Plex has no active streams."))]);
+                usage_set(out, USAGE_IDLE, "Plex has no active streams.");
             }
         }
     }
@@ -2011,14 +2004,10 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
     }
     let read: i32 = file_read_all(path.as_ptr(), ((16 * 1024) * 1024) as usize, &raw mut data, &raw mut length);
     if read == FR_MISSING {
-        return report_error(
-            err,
-            ERR_PROVIDER,
-            &[Text(w!("SABnzbd's settings file (sabnzbd.ini) was not found."))],
-        );
+        return report_error(err, ERR_PROVIDER, "SABnzbd's settings file (sabnzbd.ini) was not found.");
     }
     if read != FR_OK {
-        return report_error(err, ERR_OTHER, &[Text(w!("SABnzbd's settings file could not be read."))]);
+        return report_error(err, ERR_OTHER, "SABnzbd's settings file could not be read.");
     }
     let config: *mut SabnzbdConfig = xalloc::<SabnzbdConfig>(size_of::<SabnzbdConfig>());
     let ini: *mut u16 = utf8_to_wide(data, length as i32);
@@ -2031,7 +2020,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
     release(ini);
     'work: {
         if (*config).api_key[0] == 0 {
-            report_error(err, ERR_PROVIDER, &[Text(w!("SABnzbd's settings file has no API key."))]);
+            report_error(err, ERR_PROVIDER, "SABnzbd's settings file has no API key.");
             break 'work;
         }
         sabnzbd_api(config, w!("queue"), address.as_mut_ptr(), URLN);
@@ -2040,7 +2029,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
         }
         let q: *const JsonValue = json_get((*queue).root, w!("queue"));
         if q.is_null() || ((*q).kind != JSON_OBJECT) {
-            report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
         let mut slots: i32 = 0;
@@ -2048,14 +2037,14 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             && !json_int(json_get(q, w!("noofslots")), &raw mut slots))
             || (slots < 0)
         {
-            report_error(err, ERR_PROVIDER, &[Text(w!("SABnzbd did not report a valid queue size."))]);
+            report_error(err, ERR_PROVIDER, "SABnzbd did not report a valid queue size.");
             break 'work;
         }
         if !json_is_true(q, w!("paused")) && (slots > 0) {
             if slots == 1 {
-                usage_set(out, USAGE_IN_USE, &[Text(w!("SABnzbd is downloading 1 item."))]);
+                usage_set(out, USAGE_IN_USE, "SABnzbd is downloading 1 item.");
             } else {
-                usage_set(
+                usage_set_fmt(
                     out,
                     USAGE_IN_USE,
                     &[Text(w!("SABnzbd is downloading ")), Number(slots), Text(w!(" items."))],
@@ -2070,12 +2059,12 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
         }
         let h: *const JsonValue = json_get((*history).root, w!("history"));
         if h.is_null() || ((*h).kind != JSON_OBJECT) {
-            report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
         let items: *const JsonValue = json_get(h, w!("slots"));
         if items.is_null() || ((*items).kind != JSON_ARRAY) {
-            report_error(err, ERR_PROVIDER, &[Text(w!("SABnzbd did not return its history list."))]);
+            report_error(err, ERR_PROVIDER, "SABnzbd did not return its history list.");
             break 'work;
         }
         let mut processing: i32 = 0;
@@ -2084,7 +2073,7 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             while !item.is_null() {
                 let status: *const u16 = json_string(item, w!("status"));
                 if *status == 0 {
-                    report_error(err, ERR_PROVIDER, &[Text(w!("SABnzbd returned an incomplete history entry."))]);
+                    report_error(err, ERR_PROVIDER, "SABnzbd returned an incomplete history entry.");
                     break 'work;
                 }
                 if in_list(status, BUSY_HISTORY.as_ptr() as *mut *const u16, 8) {
@@ -2094,9 +2083,9 @@ unsafe fn check_sabnzbd_usage(providers: *mut Providers, out: *mut UsageResult, 
             }
         }
         if processing > 0 {
-            usage_set(out, USAGE_IN_USE, &[Text(w!("SABnzbd is checking or unpacking a finished download."))]);
+            usage_set(out, USAGE_IN_USE, "SABnzbd is checking or unpacking a finished download.");
         } else {
-            usage_set(out, USAGE_IDLE, &[Text(w!("SABnzbd has no active downloads."))]);
+            usage_set(out, USAGE_IDLE, "SABnzbd has no active downloads.");
         }
         ok = true;
     }
@@ -2136,7 +2125,7 @@ unsafe fn check_arr_usage(
     };
     'work: {
         if headers.0[0] == 0 {
-            report_error(err, ERR_PROVIDER, &[Text(name), Text(w!("'s API key is missing."))]);
+            report_error_fmt(err, ERR_PROVIDER, &[Text(name), Text(w!("'s API key is missing."))]);
             break 'work;
         }
         if !endpoint(&mut address, prefix, w!("api/v3/command"), err)
@@ -2145,7 +2134,7 @@ unsafe fn check_arr_usage(
             break 'work;
         }
         if (*(*commands).root).kind != JSON_ARRAY {
-            report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            report_error(err, ERR_OTHER, "The response was not understood.");
             break 'work;
         }
         let mut labels: [*const u16; 16] = [null(); 16];
@@ -2154,11 +2143,7 @@ unsafe fn check_arr_usage(
             let mut command: *const JsonValue = (*(*commands).root).first;
             while !command.is_null() {
                 if (*json_string(command, w!("status")) == 0) || (*json_string(command, w!("name")) == 0) {
-                    report_error(
-                        err,
-                        ERR_PROVIDER,
-                        &[Text(w!("The application returned an incomplete task list."))],
-                    );
+                    report_error(err, ERR_PROVIDER, "The application returned an incomplete task list.");
                     break 'work;
                 }
                 if !str_ieq(json_text(command, w!("status")), w!("started"))
@@ -2192,13 +2177,13 @@ unsafe fn check_arr_usage(
                 }
                 str_cat(list.as_mut_ptr(), 600, labels[i as usize]);
             }
-            usage_set(
+            usage_set_fmt(
                 out,
                 USAGE_IN_USE,
                 &[Text(name), Text(w!(" is running: ")), Text(list.as_ptr()), Text(w!("."))],
             );
         } else {
-            usage_set(out, USAGE_IDLE, &[Text(name), Text(w!(" is not running any tasks."))]);
+            usage_set_fmt(out, USAGE_IDLE, &[Text(name), Text(w!(" is not running any tasks."))]);
         }
         ok = true;
     }
@@ -2300,26 +2285,22 @@ unsafe fn check_pulsarr_usage(
     }
     let mut ok: bool;
     if (response.status == 401) || (response.status == 403) {
-        ok = report_error(err, ERR_PROVIDER, &[Text(w!("Pulsarr turned the check away because it needs an API key. In Settings under Wait while apps are in use, choose Find key, or paste a key from Pulsarr's Utilities → API Keys."))]);
+        ok = report_error(err, ERR_PROVIDER, "Pulsarr turned the check away because it needs an API key. In Settings under Wait while apps are in use, choose Find key, or paste a key from Pulsarr's Utilities → API Keys.");
     } else {
         ok = require_success(response.status, err);
     }
     if ok {
         let body: *mut JsonDoc = json_parse_utf8(response.body, response.body_length);
         if body.is_null() {
-            ok = report_error(err, ERR_OTHER, &[Text(w!("The response was not understood."))]);
+            ok = report_error(err, ERR_OTHER, "The response was not understood.");
         } else {
             let status: *const u16 = json_text((*body).root, w!("status"));
             if (wide_cmp(status, w!("starting")) == 0) || (wide_cmp(status, w!("stopping")) == 0) {
-                usage_set(out, USAGE_IN_USE, &[Text(w!("Pulsarr is syncing watchlists."))]);
+                usage_set(out, USAGE_IN_USE, "Pulsarr is syncing watchlists.");
             } else if (wide_cmp(status, w!("running")) == 0) || (wide_cmp(status, w!("stopped")) == 0) {
-                usage_set(out, USAGE_IDLE, &[Text(w!("Pulsarr is not starting or stopping."))]);
+                usage_set(out, USAGE_IDLE, "Pulsarr is not starting or stopping.");
             } else {
-                ok = report_error(
-                    err,
-                    ERR_PROVIDER,
-                    &[Text(w!("Pulsarr did not return a recognized workflow status."))],
-                );
+                ok = report_error(err, ERR_PROVIDER, "Pulsarr did not return a recognized workflow status.");
             }
         }
         json_free(body);
@@ -2361,10 +2342,10 @@ unsafe extern "system" fn provider_install(
     if app_is_development() {
         *result = *update;
         (*result).state = STATE_NEEDS_SETUP;
-        str_copy(
+        write_message(
             (&raw mut (*result).message).cast::<u16>(),
             MSGN,
-            w!("Development copies only check for updates. Use the installed updater to install them."),
+            "Development copies only check for updates. Use the installed updater to install them.",
         );
         return CALL_OK;
     }
@@ -2373,10 +2354,10 @@ unsafe extern "system" fn provider_install(
     if lock.is_null() {
         *result = *update;
         (*result).state = STATE_UPDATE_AVAILABLE;
-        str_copy(
+        write_message(
             (&raw mut (*result).message).cast::<u16>(),
             MSGN,
-            w!("Update waiting: another installation may still be running."),
+            "Update waiting: another installation may still be running.",
         );
         return CALL_OK;
     }
@@ -2397,10 +2378,10 @@ unsafe extern "system" fn provider_install(
         } else if !is_administrator() {
             *result = *current;
             (*result).state = STATE_NEEDS_SETUP;
-            str_copy(
+            write_message(
                 (&raw mut (*result).message).cast::<u16>(),
                 MSGN,
-                w!("Restart Media Center Updater as administrator to install Windows updates automatically."),
+                "Restart Media Center Updater as administrator to install Windows updates automatically.",
             );
         } else {
             ok = install_windows(providers, settings, current, result, lock, &raw mut err);
@@ -2453,7 +2434,7 @@ unsafe extern "system" fn provider_check_usage(
         return CALL_TIMED_OUT;
     }
     let detail: bool = (err.kind == ERR_PROVIDER) || (err.kind == ERR_CONNECT);
-    usage_set(
+    usage_set_fmt(
         result,
         USAGE_UNKNOWN,
         &[

@@ -128,6 +128,30 @@ fn port_suffix(mut port: i32, default: i32, digits: &mut [u16; 6]) -> &[u16] {
     &digits[start..]
 }
 
+// Validate the borrowed path in place. Only redirects that rewrite the URL
+// need a full Url buffer. None denotes malformed input, Some(false) a valid
+// URL outside this publisher's allowed directory.
+pub(crate) unsafe fn installer_address(text: *const u16, prefix: *const u16, suffix: *const u16) -> Option<bool> {
+    if text.is_null() {
+        return None;
+    }
+    let input = core::slice::from_raw_parts(text, wide_len(text));
+    let url = UrlView::parse(input)?;
+    let path = url.path;
+    let start = wide_len(prefix);
+    let end = wide_len(suffix);
+    if url.default_port != 443 || !url.userinfo.is_empty() || input.len() < start || path.len() < end {
+        return Some(false);
+    }
+    let tail = path.as_ptr().add(path.len() - end);
+    Some(
+        CompareStringOrdinal(text, start as i32, prefix, start as i32, TRUE) == CSTR_EQUAL
+            && CompareStringOrdinal(tail, end as i32, suffix, end as i32, TRUE) == CSTR_EQUAL
+            && !path.contains(&(b'%' as u16))
+            && !path.windows(2).any(|pair| pair == [SLASH, b'.' as u16]),
+    )
+}
+
 pub(crate) fn api_base(input: &[u16], dst: &mut [u16; URLN]) -> Option<usize> {
     let parsed = UrlView::api(input)?;
     let mut path = parsed.path;
@@ -701,9 +725,9 @@ pub(crate) unsafe extern "system" fn http_response_free(response: *mut HttpRespo
 pub(crate) unsafe fn http_check(status: i32, err: *mut Err) -> bool {
     match status {
         HTTP_OK => true,
-        HTTP_E_CONNECT => report_error(err, ERR_CONNECT, &[Text(w!("The server could not be reached."))]),
-        HTTP_E_TIMEOUT => report_error(err, ERR_TIMEOUT, &[Text(w!("The request timed out."))]),
-        HTTP_E_NETWORK => report_error(err, ERR_NETWORK, &[Text(w!("The server could not be reached."))]),
-        _ => report_error(err, ERR_OTHER, &[Text(w!("The response could not be saved."))]),
+        HTTP_E_CONNECT => report_error(err, ERR_CONNECT, "The server could not be reached."),
+        HTTP_E_TIMEOUT => report_error(err, ERR_TIMEOUT, "The request timed out."),
+        HTTP_E_NETWORK => report_error(err, ERR_NETWORK, "The server could not be reached."),
+        _ => report_error(err, ERR_OTHER, "The response could not be saved."),
     }
 }

@@ -69,7 +69,7 @@ pub(crate) unsafe extern "system" fn discover_api_key(
 ) {
     set_bytes(out, 0, size_of::<KeyDiscovery>());
     if (id != APP_RADARR) && (id != APP_SONARR) {
-        missing(out, &[Text(w!("Automatic key retrieval is available for Radarr and Sonarr."))]);
+        missing(out, "Automatic key retrieval is available for Radarr and Sonarr.");
         return;
     }
     let name: *const u16 = app_name(id);
@@ -83,7 +83,7 @@ pub(crate) unsafe extern "system" fn discover_api_key(
         || ((*address).query[0] != 0))
         || ((*address).fragment[0] != 0)
     {
-        missing(
+        missing_fmt(
             out,
             &[
                 Text(w!("Enter a valid HTTP or HTTPS address for ")),
@@ -96,7 +96,7 @@ pub(crate) unsafe extern "system" fn discover_api_key(
     }
     GetComputerNameW(computer.as_mut_ptr(), &raw mut computer_size);
     if !url_is_loopback(address) && !str_ieq((&raw const (*address).host).cast::<u16>(), computer.as_ptr()) {
-        missing(out, &[Text(name), Text(w!(" uses another computer's address. Automatic retrieval only reads keys on this PC; enter that application's key yourself."))]);
+        missing_fmt(out, &[Text(name), Text(w!(" uses another computer's address. Automatic retrieval only reads keys on this PC; enter that application's key yourself."))]);
         release(address);
         return;
     }
@@ -114,7 +114,7 @@ pub(crate) unsafe extern "system" fn discover_api_key(
     let mut length: usize = 0;
     let read: i32 = file_read_all(path.as_ptr(), MAXIMUM_CONFIG_LENGTH, &raw mut data, &raw mut length);
     if read == FR_MISSING {
-        missing(
+        missing_fmt(
             out,
             &[
                 Text(name),
@@ -124,20 +124,23 @@ pub(crate) unsafe extern "system" fn discover_api_key(
             ],
         );
     } else if read == FR_TOO_LARGE {
-        missing(out, &[Text(name), Text(w!("'s settings file could not be read safely. Enter its key yourself."))]);
+        missing_fmt(
+            out,
+            &[Text(name), Text(w!("'s settings file could not be read safely. Enter its key yourself."))],
+        );
     } else {
         // File and XML problems are reported without detail: the text may hold configuration values or private paths.
         let doc: *mut XmlDoc = if read == FR_OK { xml_parse(data, length) } else { null_mut() };
         // Only need enough room to tell whether the key exceeds the 1024-character limit.
         let mut key: [u16; 1032] = [0; 1032];
         if doc.is_null() {
-            missing(out, &[Text(w!("Could not read ")), Text(name), Text(w!("'s settings on this PC. Try retrieving its key again, or copy it from Settings > General > Security."))]);
+            missing_fmt(out, &[Text(w!("Could not read ")), Text(name), Text(w!("'s settings on this PC. Try retrieving its key again, or copy it from Settings > General > Security."))]);
         } else if !endpoint_matches(id, address, (*doc).root) {
-            missing(out, &[Text(w!("The ")), Text(name), Text(w!(" address does not match the copy installed on this PC. Check its address or enter its key yourself."))]);
+            missing_fmt(out, &[Text(w!("The ")), Text(name), Text(w!(" address does not match the copy installed on this PC. Check its address or enter its key yourself."))]);
         } else {
             child_text((*doc).root, w!("ApiKey"), key.as_mut_ptr(), 1032);
             if key[0] == 0 {
-                missing(
+                missing_fmt(
                     out,
                     &[
                         Text(name),
@@ -147,7 +150,7 @@ pub(crate) unsafe extern "system" fn discover_api_key(
                     ],
                 );
             } else if (wide_len(key.as_ptr()) > 1024) || str_has_control(key.as_ptr()) {
-                missing(out, &[Text(name), Text(w!("'s saved API key could not be read safely. Copy its key from Settings > General > Security."))]);
+                missing_fmt(out, &[Text(name), Text(w!("'s saved API key could not be read safely. Copy its key from Settings > General > Security."))]);
             } else {
                 (*out).found = true;
                 str_copy((&raw mut (*out).api_key).cast::<u16>(), KEYN, key.as_ptr());
@@ -365,7 +368,7 @@ pub(crate) unsafe extern "system" fn discover_pulsarr_api_key(data_directory: *c
         pulsarr_data_directory(directory.as_mut_ptr(), PATHN);
     }
     if !dir_exists(directory.as_ptr()) {
-        missing(out, &[Text(w!("Pulsarr's data folder was not found on this PC. Start Pulsarr and try again, or paste a key from Utilities → API Keys."))]);
+        missing(out, "Pulsarr's data folder was not found on this PC. Start Pulsarr and try again, or paste a key from Utilities → API Keys.");
         return;
     }
     let mut db_type: [u16; 64] = [0; 64];
@@ -376,7 +379,7 @@ pub(crate) unsafe extern "system" fn discover_pulsarr_api_key(data_directory: *c
     ];
     pulsarr_env_values(directory.as_ptr(), env.as_mut_ptr(), 2, &raw mut failed);
     if env[0].found && str_ieq(db_type.as_ptr(), w!("postgres")) {
-        missing(out, &[Text(w!("Pulsarr keeps its settings in PostgreSQL, so its key cannot be read automatically. Paste a key from Pulsarr's Utilities → API Keys."))]);
+        missing(out, "Pulsarr keeps its settings in PostgreSQL, so its key cannot be read automatically. Paste a key from Pulsarr's Utilities → API Keys.");
         return;
     }
     if (!failed && env[1].found) && path_is_absolute(db_path.as_ptr()) {
@@ -387,32 +390,29 @@ pub(crate) unsafe extern "system" fn discover_pulsarr_api_key(data_directory: *c
     }
     if failed {
         // Database and file errors can include paths, so only a general message is shown.
-        missing(out, &[Text(w!("Could not read Pulsarr's database on this PC. Try Find key again, or paste a key from Utilities → API Keys."))]);
+        missing(out, "Could not read Pulsarr's database on this PC. Try Find key again, or paste a key from Utilities → API Keys.");
         return;
     }
     if !file_exists(database.as_ptr()) {
-        missing(out, &[Text(w!("Pulsarr's database was not found on this PC. Start Pulsarr and try again, or paste a key from Utilities → API Keys."))]);
+        missing(out, "Pulsarr's database was not found on this PC. Start Pulsarr and try again, or paste a key from Utilities → API Keys.");
         return;
     }
     let mut key: [u16; KEYN + 8] = [0; KEYN + 8];
     let result: i32 = read_active_api_key(database.as_ptr(), key.as_mut_ptr(), KEYN + 8);
     str_trim(key.as_mut_ptr());
     if result < 0 {
-        missing(out, &[Text(w!("Could not read Pulsarr's database on this PC. Try Find key again, or paste a key from Utilities → API Keys."))]);
+        missing(out, "Could not read Pulsarr's database on this PC. Try Find key again, or paste a key from Utilities → API Keys.");
     } else if (result == 0) || (key[0] == 0) {
-        missing(out, &[Text(w!("Pulsarr does not have an API key yet. In Pulsarr, open Utilities → API Keys and generate a key, then choose Find key again."))]);
+        missing(out, "Pulsarr does not have an API key yet. In Pulsarr, open Utilities → API Keys and generate a key, then choose Find key again.");
     } else if (wide_len(key.as_ptr()) > 1024) || str_has_control(key.as_ptr()) {
-        missing(
-            out,
-            &[Text(w!("Pulsarr's saved API key could not be read safely. Paste a key from Utilities → API Keys."))],
-        );
+        missing(out, "Pulsarr's saved API key could not be read safely. Paste a key from Utilities → API Keys.");
     } else {
         (*out).found = true;
         str_copy((&raw mut (*out).api_key).cast::<u16>(), KEYN, key.as_ptr());
-        str_copy(
+        write_message(
             (&raw mut (*out).message).cast::<u16>(),
             MSGN,
-            w!("Pulsarr's API key was found on this PC and saved securely."),
+            "Pulsarr's API key was found on this PC and saved securely.",
         );
     }
 
@@ -456,22 +456,22 @@ pub(crate) unsafe extern "system" fn evaluate_pulsarr_setup(
         actual.as_mut_ptr(),
         PATHN,
     );
-    let message: *const u16 = if !registered {
-        w!("Pulsarr's official Windows installation was not found on this PC. Automatic updates require its Windows installer with the service option selected. Copies started by hand or through Docker need a different update method.")
+    let message = if !registered {
+        "Pulsarr's official Windows installation was not found on this PC. Automatic updates require its Windows installer with the service option selected. Copies started by hand or through Docker need a different update method."
     } else if !executable_exists {
-        w!("Pulsarr's Windows installation was found, but its background service program is missing. Run its official Windows installer with the service option selected before using automatic updates.")
+        "Pulsarr's Windows installation was found, but its background service program is missing. Run its official Windows installer with the service option selected before using automatic updates."
     } else if !service_exists {
-        w!("Pulsarr is installed, but its Windows service was not found. Run its official Windows installer with the service option selected before using automatic updates.")
+        "Pulsarr is installed, but its Windows service was not found. Run its official Windows installer with the service option selected before using automatic updates."
     } else if !path_same(expected_executable, actual.as_ptr()) {
-        w!("Pulsarr's Windows service points to a different or unrecognized copy. Its setup needs to be corrected with the official Windows installer before automatic updates can be used.")
+        "Pulsarr's Windows service points to a different or unrecognized copy. Its setup needs to be corrected with the official Windows installer before automatic updates can be used."
     } else if selected_tasks.is_null() {
-        w!("Pulsarr's Windows service was found, but its saved installation choices could not be read. Run its official Windows installer once to save those choices before using automatic updates.")
+        "Pulsarr's Windows service was found, but its saved installation choices could not be read. Run its official Windows installer once to save those choices before using automatic updates."
     } else {
         (*out).supported = true;
-        w!("This PC already meets the requirement: Pulsarr is installed using its official Windows installer and is set up as a Windows service. Its saved installation choices were found, so no reinstall is needed for automatic updates.")
+        "This PC already meets the requirement: Pulsarr is installed using its official Windows installer and is set up as a Windows service. Its saved installation choices were found, so no reinstall is needed for automatic updates."
     };
 
-    str_copy((&raw mut (*out).message).cast::<u16>(), MSGN, message);
+    write_message((*out).message.as_mut_ptr(), MSGN, message);
 }
 
 pub(crate) unsafe fn check_pulsarr_setup(out: *mut PulsarrSetup) {

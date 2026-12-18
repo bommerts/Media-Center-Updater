@@ -82,6 +82,7 @@ windows-sys = { version = "0.61.2", features = [
 panic = "abort"
 
 [profile.release]
+opt-level = "s"
 panic = "abort"
 codegen-units = 1
 lto = true

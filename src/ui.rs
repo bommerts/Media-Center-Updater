@@ -40,6 +40,11 @@ const UNIT_PIXEL: i32 = 2;
 const CAP_ROUND: i32 = 2;
 const JOIN_ROUND: i32 = 2;
 static mut DPI: u32 = 96;
+static mut INSTANCE: *mut void = null_mut();
+// Small margins, icon sizes and line spacing account for most layout calls.
+// Recompute them once per monitor change, before creating or resizing controls.
+const SMALL_SIZES: usize = 65;
+static mut PIXELS: [i32; SMALL_SIZES] = [0; SMALL_SIZES];
 static mut THEME: Theme = unsafe { zeroed() };
 static mut FONTS: [*mut void; FONT_COUNT as usize] = [null_mut(); FONT_COUNT as usize];
 static mut LINE_HEIGHTS: [i32; FONT_COUNT as usize] = [0; FONT_COUNT as usize];
@@ -86,8 +91,13 @@ type FlushMenuThemesFn = Option<unsafe extern "system" fn()>;
 static mut SET_PREFERRED_APP_MODE: SetPreferredAppModeFn = None;
 static mut ALLOW_DARK_MODE_FOR_WINDOW: AllowDarkModeForWindowFn = None;
 static mut FLUSH_MENU_THEMES: FlushMenuThemesFn = None;
+#[inline(always)]
 pub(crate) unsafe fn ui_px(value: i32) -> i32 {
-    MulDiv(value, DPI as i32, 96)
+    if (value as usize) < SMALL_SIZES {
+        PIXELS[value as usize]
+    } else {
+        MulDiv(value, DPI as i32, 96)
+    }
 }
 
 pub(crate) unsafe fn ui_theme() -> *const Theme {
@@ -106,7 +116,8 @@ pub(crate) unsafe fn ui_stroke_brush() -> *mut void {
     STROKE_BRUSH
 }
 
-pub(crate) unsafe fn ui_init() {
+pub(crate) unsafe fn ui_init(instance: *mut void) {
+    INSTANCE = instance;
     MEASURE_DC = CreateCompatibleDC(null_mut());
     let mut controls: INITCOMMONCONTROLSEX = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -122,7 +133,7 @@ pub(crate) unsafe fn ui_init() {
     GdiplusStartup(&raw mut GDIPLUS_TOKEN, &raw mut input, null_mut());
     let mut spinner: WNDCLASSW = zeroed();
     spinner.lpfnWndProc = Some(spinner_proc);
-    spinner.hInstance = GetModuleHandleW(null());
+    spinner.hInstance = INSTANCE;
     spinner.lpszClassName = w!("McuSpinner");
     spinner.cbWndExtra = (size_of::<isize>() * 2) as i32;
     RegisterClassW(&raw mut spinner);
@@ -201,6 +212,9 @@ pub(crate) unsafe fn ui_set_dpi(value: u32) {
         FontSpec { size: 26, weight: 600 },
     ];
     DPI = if value != 0 { value } else { 96 };
+    for i in 0..SMALL_SIZES as i32 {
+        PIXELS[i as usize] = MulDiv(i, DPI as i32, 96);
+    }
     let dc: *mut void = GetDC(null_mut());
     for i in 0..FONT_COUNT {
         if !FONTS[i as usize].is_null() {
@@ -355,7 +369,7 @@ unsafe fn create_control(
         0,
         parent,
         (id as isize) as *mut void,
-        GetModuleHandleW(null()),
+        INSTANCE,
         null(),
     );
     SetWindowLongPtrW(control, GWLP_USERDATA, data);
@@ -530,7 +544,7 @@ pub(crate) unsafe fn ui_add_tooltip(control: *mut void, text: *const u16) {
             CW_USEDEFAULT,
             GetAncestor(control, GA_ROOT),
             null_mut(),
-            GetModuleHandleW(null()),
+            INSTANCE,
             null(),
         );
         SendMessageW(TOOLTIPS, TTM_SETMAXTIPWIDTH, 0, ui_px(340) as isize);
@@ -589,7 +603,12 @@ unsafe fn measure_text(control: *mut void, width: i32) -> SIZE {
     let mut height: i32 = 0;
     if (length != 0) || (width == 0) {
         let dc = if MEASURE_DC.is_null() { GetDC(control) } else { MEASURE_DC };
-        let previous: *mut void = SelectObject(dc, SendMessageW(control, WM_GETFONT, 0, 0) as *mut void);
+        let font = if cacheable {
+            FONTS[data_font(data as isize) as usize]
+        } else {
+            SendMessageW(control, WM_GETFONT, 0, 0) as *mut void
+        };
+        let previous = SelectObject(dc, font);
         height = DrawTextW(
             dc,
             if length != 0 { text } else { w!(" ") },

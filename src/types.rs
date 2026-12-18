@@ -202,13 +202,6 @@ pub(crate) struct Coordinator {
     pub(crate) parallel_checks: bool,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct RunSnapshot {
-    pub(crate) programs: [ProgramSettings; APP_COUNT as usize],
-    pub(crate) count: i32,
-}
-
 pub(crate) const SCHEDULE_NOT_DUE: i32 = 0;
 pub(crate) const SCHEDULE_DUE: i32 = 1;
 pub(crate) const SCHEDULE_SAVE_FAILED: i32 = 2;
@@ -257,6 +250,7 @@ pub(crate) const HTTP_E_TOO_LARGE: i32 = 3;
 pub(crate) const HTTP_E_NETWORK: i32 = 4;
 pub(crate) const HTTP_E_FILE: i32 = 5;
 
+// On success the sender must initialize every response field, including the full location buffer.
 pub(crate) type HttpSendFn =
     Option<unsafe extern "system" fn(*mut void, *const HttpRequest, *mut HttpResponse) -> i32>;
 

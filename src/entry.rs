@@ -182,10 +182,10 @@ pub(crate) unsafe fn window_main(
         entry.time = dto_now();
         entry.is_error = true;
         str_copy((&raw mut entry.application).cast::<u16>(), 64, w!("Media Center Updater"));
-        str_copy(
+        write_message(
             (&raw mut entry.message).cast::<u16>(),
             MSGN,
-            w!("Windows could not start the update. Reopen the updater and try again."),
+            "Windows could not start the update. Reopen the updater and try again.",
         );
         store_log(&raw mut STORE, &raw mut entry);
         exit_code = 1;
