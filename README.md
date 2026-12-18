@@ -2,7 +2,7 @@
 
 <h1 align="center">Media Center Updater</h1>
 
-<p align="center"><strong>Current version: 0.4.7</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
+<p align="center"><strong>Current version: 0.4.8</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
 
 A Windows app that keeps the software on a home media server up to date. It checks for and installs updates for **Plex Media Server**, **SABnzbd**, **Radarr**, **Sonarr**, and **Pulsarr**, either when you click a button or on a schedule.
 
@@ -20,7 +20,7 @@ A Windows app that keeps the software on a home media server up to date. It chec
 - Minimizes to the notification area (system tray) so it can keep running in the background.
 - Light, dark, or system theme.
 
-The app is written in x64 assembly and calls Windows directly. Everything runs from one file, `MediaCenterUpdater.exe`. There is no separate runtime to install.
+Starting with version 0.4.8, Media Center Updater is written in Rust. It runs from a single `MediaCenterUpdater.exe` with no separate runtime to install. You can [build it from source](#building) or compare the [earlier C11 code](https://github.com/bommerts/Media-Center-Updater/tree/performance-c), [assembly code](https://github.com/bommerts/Media-Center-Updater/tree/bce8fafc7bb9445c47d135ff19038cf432fa7035) and [benchmark results](#comparison-on-windows-x64).
 
 ## Why these apps, and why Windows only?
 
@@ -134,49 +134,117 @@ The updater keeps the current activity log (up to 2 MB) and crash log (up to 512
 
 ## Building
 
-- Install the Microsoft x64 assembler (`ml64.exe`), linker and Windows SDK from Visual Studio 2022 or later or the free [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/). Select **Desktop development with C++**. Only the tests and benchmarks use the included C compiler.
-- Install [CMake](https://cmake.org/download/) 3.21 or later.
+Install [Rust](https://rustup.rs/) with the stable x64 MSVC toolchain and [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with **Desktop development with C++** and the Windows SDK. The SDK supplies the Windows resource compiler and linker. The compatibility tests use the Microsoft C compiler.
 
-Run this in PowerShell from the repo folder.
+Build and test without changing the local app from a PowerShell prompt in the repository.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\Publish.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Publish.ps1 -NoStage
 ```
 
-This assembles the app, runs the tests, then replaces `App\MediaCenterUpdater.exe` in one step. Other files in the folder stay untouched. Use `-SkipTests` to build without the C compiler. To build the installer in `Installer\Output`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and add `-Installer`. The app, resources and setup share the version in `src\version.h`.
+The compiled app is `build\rust\release\MediaCenterUpdater.exe`. Omit `-NoStage` to replace `App\MediaCenterUpdater.exe` after the tests pass. Other files in `App` stay in place. With [Inno Setup 6](https://jrsoftware.org/isinfo.php) installed, `-Installer` also creates a setup program in `Installer\Output`. The version in `Cargo.toml` supplies both the app and Windows file versions.
 
-The port used a one-time compiler-assisted translation and hand-written assembly. Edit the `src\*.asm` files directly. `native.inc` defines shared layouts and Windows x64 calling conventions. `main.asm` starts the app, `mainwindow.asm` and `ui.asm` draw the window, and `coordinator.asm` and `providers.asm` handle updates. The executable links only to Windows system libraries.
+The app is native Rust. It calls Windows through Microsoft's `windows-sys` bindings and uses the Windows process heap. The release build uses link-time optimization and a small Windows entry point without the Rust standard library. Windows calls, message handlers and some internal data structures use unsafe Rust. The C code under `Tests` links to a separate test build of the Rust library and is never compiled into the app.
 
 ### Development copy
 
-The normal build asks for administrator rights every time it starts and shares its settings with an installed copy. For working on the app, build a development copy instead:
+The normal app requests administrator rights and shares its profile with an installed copy. Build the separate development copy with the following command.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\Publish.ps1 -Dev
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Publish.ps1 -Dev
 ```
 
-The development copy in `build\dev` can run alongside an installed copy. It checks for updates only, even on a schedule or when run as administrator. It cannot install updates or change the Windows startup task. Its settings and logs go in `%LOCALAPPDATA%\MediaCenterUpdater.Dev` by default. Set `MCU_DEV_DATA` to use another folder.
+`build\rust-dev\release\MediaCenterUpdater.exe` runs without elevation alongside an installed copy. It checks for updates only, even on a schedule or when run as administrator. It cannot install updates or change the Windows startup task. It stores its data under `%LOCALAPPDATA%\MediaCenterUpdater.Dev` unless `MCU_DEV_DATA` names a different folder.
 
-### Tests
+### Tests and benchmarks
 
-`Tests\tests.c` runs the same assembly code as the app. It checks scheduling, encrypted settings, log rotation, update eligibility, activity checks, safe restarts, service recovery and self-updates. It verifies that independent checks overlap, installations stay sequential and automatic saves skip a write only when both the preferences and the file still match. It also exercises memory operations, Unicode, malformed responses and interrupted downloads. Short-lived test processes stand in for installers. The default test run never installs updates or contacts live media apps.
+The build runs Rust unit tests and the existing cross-language checks for update decisions, concurrent requests, ordered results, sequential installs, schedules, encrypted settings, recovery, log rotation, Unicode and interrupted downloads. The tests use temporary data, loopback servers and a simulated installer. They never install updates or contact live media apps.
 
-The test program can also look at the PC it runs on without changing anything: `tests.exe --inspect-local` checks each app for updates, `--inspect-usage` asks whether each app is busy, `--inspect-pulsarr-key` looks for Pulsarr's API key (it never prints the key), and `--inspect-self-update 0.1.0` finds, downloads and verifies this app's latest release as if version 0.1.0 were installed, without running it.
-
-### Offline benchmarks
-
-After a normal build, run these commands in an x64 Developer PowerShell window from the repo folder.
+After a `-NoStage` build, run any of the following from the repository.
 
 ```powershell
-cmake.exe --build build\release --target benchmark
-.\build\release\benchmark.exe
+.\build\rust\release\tests.exe
+.\build\rust\release\benchmark.exe
+.\build\rust\release\benchmark.exe --checks
+.\build\rust\release\benchmark.exe --windows
 ```
 
-`Tests\benchmark.c` reports nanoseconds per operation as CSV. It checks each result and times only the work after warm-up. Cases cover a simulated Radarr check, a release manifest, 64 Plex sessions, XML, two version strings, five app settings and the last 30 of 9,000 activity entries. It uses temporary files and makes no network requests.
+- The default benchmark checks the results of seven offline operations and prints CSV timings in nanoseconds per operation after warm-up.
+- `--checks` simulates two replies per app with 50 ms per reply. It verifies the results and reports the average of eight sequential and eight parallel runs, including activity logging.
+- `--windows` measures one lookup of a missing test task and a WMI query for the benchmark process's own command line. It makes no changes. Run in fresh processes to compare first-use costs.
 
-Run `.\build\release\benchmark.exe --checks` to compare sequential and parallel checks in the same build. It simulates two responses each from Radarr and Sonarr, with a 50 ms wait per response. It verifies all four requests and both results, then reports the average of eight runs per mode. This measures the update logic and activity logging. It excludes window drawing, real network delays and installation.
+Optional inspections in `tests.exe` use real services. `--inspect-local` checks for updates, `--inspect-usage` checks whether apps are busy, and `--inspect-pulsarr-key` looks for the key without printing it. `--inspect-self-update 0.1.0` downloads and verifies the latest updater release as if version 0.1.0 were installed, without running it.
 
-For a comparison with the original C version, build commit `06e661d8` in Release mode in a separate directory. Link the same benchmark object against its `core.lib` and the Windows libraries listed in that revision's CMake file. Alternate the two runs and compare medians. These timings exclude internet delays and installer time.
+### Startup and memory
+
+With the development build available, use an x64 Developer PowerShell window. The optional Rust example takes a workload, the number of measured rounds and one to three paths to local development builds.
+
+```powershell
+cargo.exe build --release --locked --example desktop
+.\target\release\examples\desktop.exe start 36 .\build\rust-dev\release\MediaCenterUpdater.exe
+```
+
+Use `history` for 9,000 log entries or `daily` for two daily schedules. Supply the C and assembly development EXEs as additional arguments to compare all three in the same run. Close any running development copy first. The driver checks the development markers, uses a private desktop and a fresh temporary profile, and removes it after exit. It warms up each build once, changes the launch order each round and writes CSV data. Use the median of each column per build. It never clicks a check or install button.
+
+### Comparison on Windows x64
+
+The new Rust EXE is **244.5 KiB** with the full icon and Windows resources. It is 81 KiB smaller than the previous Rust build (24.9%) and 12 KiB smaller than assembly (4.7%). Compared with previous Rust, repeat Radarr checks took 24.8% less time. Checking Radarr and Sonarr together took 15.5% less time. When each server reply took an extra 50 ms, all three versions took about 107 ms.
+
+Measured December 17, 2026 on Windows 11 x64 (build 26300) with an AMD Ryzen 9 9950X3D. The benchmarks used version 0.4.7 for all three builds. The [optimized Rust code](https://github.com/bommerts/Media-Center-Updater/tree/d249e3959f8d99b20fb9c77301360f061228353e) became the basis for 0.4.8. Both Rust builds use Rust 1.99.1 with link-time optimization. The new build uses `opt-level = "s"` and the Windows [segment heap](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). The [previous Rust comparison](https://github.com/bommerts/Media-Center-Updater/blob/3886a0bbfe204f94324eccecb77ed015ea4075d7/README.md#comparison-on-windows-x64) includes the earlier C results. [Assembly](https://github.com/bommerts/Media-Center-Updater/tree/bce8fafc7bb9445c47d135ff19038cf432fa7035) uses Microsoft ml64. Results are medians across all six launch orders. Small differences can reflect normal timing variation.
+
+| Desktop task | Rounds | Previous Rust | New Rust | Assembly |
+| --- | ---: | ---: | ---: | ---: |
+| Open the app (ms) | 60 | 81.00 | 78.70 | 88.71 |
+| Open with 9,000 entries (ms) | 42 | 88.81 | 86.96 | 95.81 |
+| Open with two schedules (ms) | 36 | 82.16 | 80.78 | 88.47 |
+| Open Settings (ms) | 60 | 8.97 | 8.99 | 9.60 |
+| Open Settings with history (ms) | 42 | 8.03 | 8.21 | 8.57 |
+| First Radarr check (ms) | 30 | 19.02 | 17.63 | 20.56 |
+| Repeat Radarr check (ms) | 30 | 4.58 | 3.45 | 5.00 |
+| Radarr and Sonarr (ms) | 30 | 8.02 | 6.77 | 7.99 |
+| Both apps with delay (ms) | 30 | 107.50 | 106.56 | 107.85 |
+| Exit (ms) | 60 | 16.07 | 15.82 | 16.58 |
+| Exit with history (ms) | 42 | 18.08 | 17.69 | 18.64 |
+
+Each build had 228 timed launches plus warm-ups, followed by six separate stress runs. The desktop tests used a private desktop and fresh development profiles with automatic checks and installations disabled. Startup tests disabled monitoring. Opening time ends when the Check button becomes available. The history test shows the latest 30 entries. The schedule test sets both schedules to daily. The first Settings and exit rows use empty-history runs.
+
+Each check starts with a click and ends when the button is enabled and the window responds. Local servers supplied test data. The first Radarr check includes saving the key. Repeat times use the last 20 of 30 checks per launch. The two-app rows use the last eight of nine checks, or the last three of four with 50 ms added to each of two replies per app.
+
+| Resource | Rounds | Previous Rust | New Rust | Assembly |
+| --- | ---: | ---: | ---: | ---: |
+| Release EXE (KiB) | 1 | 325.5 | 244.5 | 256.5 |
+| Idle working set (MiB) | 60 | 31.55 | 31.44 | 31.79 |
+| Idle private memory (MiB) | 60 | 5.37 | 5.21 | 5.38 |
+| Private memory with history (MiB) | 42 | 5.27 | 5.25 | 5.32 |
+| Private memory after Radarr (MiB) | 30 | 6.24 | 6.23 | 6.28 |
+| Private memory after both apps (MiB) | 30 | 7.13 | 6.39 | 7.26 |
+| Working set after delayed checks (MiB) | 30 | 35.42 | 35.00 | 35.81 |
+| Private memory after delayed checks (MiB) | 30 | 6.97 | 6.36 | 7.36 |
+| Peak working set (MiB) | 30 | 35.47 | 35.02 | 35.86 |
+| Working set after 1,200 checks (MiB) | 6 | 38.53 | 36.21 | 40.11 |
+| Private memory after 1,200 checks (MiB) | 6 | 10.36 | 7.51 | 11.95 |
+| Startup CPU cycles (million) | 60 | 578.8 | 569.4 | 610.9 |
+| Repeat Radarr CPU cycles (million) | 30 | 25.0 | 19.6 | 26.6 |
+| Startup controls | 60 | 155 | 145 | 177 |
+| Controls with history | 42 | 245 | 235 | 267 |
+
+Idle memory was sampled 600 ms after the window was ready, or 200 ms with history. The working set includes shared pages. Private memory counts the memory Windows commits for the process alone. The Radarr and two-app rows use immediate replies. The peak working set comes from the delayed checks. Each stress run made 1,200 consecutive checks with two daily schedules configured, alternating success and simulated HTTP 401 and 502 errors. Private memory grew during the stress test in all three builds. At the end, the new Rust build used 27.5% less private memory than previous Rust and 37.1% less than assembly.
+
+| Operation | Rounds | Previous Rust | New Rust | Assembly |
+| --- | ---: | ---: | ---: | ---: |
+| Process Radarr replies (ns) | 96 | 526.0 | 519.9 | 809.4 |
+| Parse release details (ns) | 96 | 562.7 | 451.0 | 687.1 |
+| Read 64 Plex sessions (µs) | 96 | 4.54 | 4.29 | 6.01 |
+| Read XML settings (ns) | 96 | 299.7 | 289.4 | 395.0 |
+| Compare versions (ns) | 96 | 12.27 | 11.46 | 13.98 |
+| Load settings (µs) | 96 | 24.05 | 23.85 | 24.95 |
+| Read recent activity (µs) | 96 | 28.55 | 26.29 | 31.85 |
+| Check startup task (ms) | 96 | 3.106 | 3.154 | 3.183 |
+| Read launch options (ms) | 96 | 24.456 | 24.630 | 24.582 |
+
+All three release cores used the same compiled C benchmark driver. Each test program used its app’s Windows settings without elevation. The seven offline tests ran on the same logical processor. The two Windows lookups took 0.05 ms and 0.17 ms longer than in previous Rust. Each sample queried a missing test task and the benchmark process itself in a fresh process. In a separate simulation without the UI, two applications with 50 ms replies took 203.1 ms in sequence and 101.9 ms in parallel in the new Rust build (median of 6 runs).
+
+In a separate compatibility test, all three builds took turns opening one temporary profile. Across nine launches they reused the encrypted test keys and preserved both schedules and all 180 activity records. The previous and new Rust windows matched pixel for pixel in 40 views across both themes, scrolling, resizing, schedules and history. The history reader also matched the previous version in 2,000 comparisons with varying row limits, damaged lines, duplicate keys and mixed offsets.
 
 ## License
 
