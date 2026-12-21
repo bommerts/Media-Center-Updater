@@ -395,7 +395,10 @@ pub(crate) const FONT_CAPTION_STRONG: i32 = 3;
 pub(crate) const FONT_SUBTITLE: i32 = 4;
 pub(crate) const FONT_TITLE: i32 = 5;
 pub(crate) const FONT_HEADER: i32 = 6;
-pub(crate) const FONT_COUNT: i32 = 7;
+pub(crate) const FONT_TAB: i32 = 7;
+pub(crate) const FONT_SYMBOL: i32 = 8;
+pub(crate) const FONT_PROGRAM_SYMBOL: i32 = 9;
+pub(crate) const FONT_COUNT: i32 = 10;
 
 pub(crate) const TEXT_PRIMARY: i32 = 0;
 pub(crate) const TEXT_SECONDARY: i32 = 1;
@@ -411,13 +414,20 @@ pub(crate) const SURFACE_INFO: i32 = 2;
 pub(crate) const SURFACE_SUCCESS: i32 = 3;
 pub(crate) const SURFACE_WARNING: i32 = 4;
 pub(crate) const SURFACE_ERROR: i32 = 5;
-pub(crate) const SURFACE_COUNT: i32 = 6;
+pub(crate) const SURFACE_TABS: i32 = 6;
+pub(crate) const SURFACE_COLUMNS: i32 = 7;
+pub(crate) const SURFACE_COUNT: i32 = 8;
 
 pub(crate) const BUTTON_STANDARD: i32 = 0;
 pub(crate) const BUTTON_ACCENT: i32 = 1;
 pub(crate) const BUTTON_SWITCH: i32 = 2;
 pub(crate) const BUTTON_CHECK: i32 = 3;
-pub(crate) const BUTTON_TAB: i32 = 4;
+pub(crate) const BUTTON_UPDATES_TAB: i32 = 4;
+pub(crate) const BUTTON_SETTINGS_TAB: i32 = 5;
+pub(crate) const BUTTON_TABLE_SWITCH: i32 = 6;
+pub(crate) const BUTTON_SCAN: i32 = 7;
+pub(crate) const BUTTON_INSTALL: i32 = 8;
+pub(crate) const BUTTON_LOGS: i32 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

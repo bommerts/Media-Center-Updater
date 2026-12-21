@@ -67,6 +67,10 @@ const TIMING_ID_COUNT: i32 = TIMING_DAY + 7;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Decoration {
     Card,
+    ProgramIcon(i32),
+    ColumnHeader,
+    Separator,
+    History,
     Notice(i32),
     Dot(u32),
     Field(*mut void),
@@ -78,7 +82,7 @@ struct Decor {
     rect: RECT,
 }
 
-// Each panel has at most a few cards, fields, notices and five status dots.
+// Each panel has at most a few cards, fields, notices and five icon/dot pairs.
 // The activity entries share a card regardless of the number of rows.
 const DECOR_CAPACITY: usize = 32;
 
@@ -131,9 +135,7 @@ struct ProgramRow {
     state_text: *mut void,
     version: *mut void,
     message_text: *mut void,
-    monitor_header: *mut void,
     monitor: *mut void,
-    auto_header: *mut void,
     auto_install: *mut void,
     usage: *mut void,
     usage_description: *mut void,
@@ -195,7 +197,6 @@ struct WindowState {
     next_app_update_attempt: i64,
     installer_path: [u16; PATHN],
     title: *mut void,
-    subtitle: *mut void,
     busy_ring: *mut void,
     check: *mut void,
     install: *mut void,
@@ -205,7 +206,7 @@ struct WindowState {
     panels: [Panel; 2],
     batch: *mut LayoutBatch,
     summary: InfoBar,
-    apps_title: *mut void,
+    column_headers: [*mut void; 4],
     monitored_text: *mut void,
     activity_title: *mut void,
     open_logs: *mut void,
@@ -213,7 +214,6 @@ struct WindowState {
     rows: [ProgramRow; APP_COUNT as usize],
     activity_rows: [ActivityRow; ACTIVITY_ROWS as usize],
     activity_count: i32,
-    settings_title: *mut void,
     settings_intro: *mut void,
     schedule_title: *mut void,
     schedule_description: *mut void,
@@ -383,6 +383,7 @@ unsafe fn info_set(bar: *mut InfoBar, title: *const u16, message: *const u16, se
 
 #[inline(never)]
 unsafe fn show_summary(title: *const u16, message: *const u16, severity: i32) {
+    W.summary.open = true;
     info_set(&raw mut W.summary, title, message, severity);
 }
 
@@ -483,7 +484,7 @@ unsafe fn update_row_text(row: *mut ProgramRow) {
         ],
     );
     ui_set_text((*row).state_text, state_label(row));
-    ui_set_text((*row).version, version.as_ptr());
+    ui_set_text((*row).version, if (*row).installed[0] == 0 { w!("") } else { version.as_ptr() });
     ui_set_text((*row).message_text, (&raw const (*row).message).cast::<u16>());
 }
 
@@ -707,89 +708,97 @@ unsafe fn layout_info(panel: *mut Panel, bar: *mut InfoBar, x: i32, y: i32, widt
     height
 }
 
-unsafe fn layout_program(panel: *mut Panel, row: *mut ProgramRow, x: i32, y: i32, width: i32) -> i32 {
+// Column positions are shared by the heading and every application row.
+struct AppColumns {
+    icon: i32,
+    name: i32,
+    status: i32,
+    monitor: i32,
+    install: i32,
+}
+
+unsafe fn layout_program(panel: *mut Panel, row: *mut ProgramRow, columns: &AppColumns, y: i32) -> i32 {
     if (*row).text_changed {
         update_row_text(row);
     }
-    let pad_x: i32 = ui_px(16);
-    let pad_y: i32 = ui_px(13);
-    let gap: i32 = ui_px(20);
-    let c1: i32 = ui_px(240);
-    let c3: i32 = ui_px(122);
-    let c4: i32 = ui_px(140);
-    let c2: i32 = maximum(((((width - (pad_x * 2)) - c1) - c3) - c4) - (gap * 3), ui_px(120));
-    let x1: i32 = x + pad_x;
-    let x2: i32 = (x1 + c1) + gap;
-    let x3: i32 = (x2 + c2) + gap;
-    let x4: i32 = (x3 + c3) + gap;
+    let pad_y = ui_px(15);
+    let icon = ui_px(40);
+    let x1 = columns.name;
+    let x2 = columns.status;
+    let c1 = x2 - x1 - ui_px(16);
+    let c2 = columns.monitor - ui_px(58) - x2;
     let name_height: i32 = ui_text_height((*row).name, c1);
     let description_height: i32 = ui_text_height((*row).description, c1);
-    let h1: i32 = (name_height + ui_px(5)) + description_height;
-    let dot: i32 = ui_px(7);
-    let state_height: i32 = ui_line_height(FONT_STRONG);
+    let h1 = name_height + ui_px(3) + description_height;
+    let dot = ui_px(8);
+    let state_width = c2 - dot - ui_px(8);
+    let state_height = ui_text_height((*row).state_text, state_width);
     let version_height: i32 = ui_text_height((*row).version, c2);
     let message_height: i32 = ui_text_height((*row).message_text, c2);
-    let h2: i32 = ((state_height + ui_px(6)) + version_height)
-        + if message_height != 0 { ui_px(6) + message_height } else { 0 };
-    let header_height: i32 = ui_line_height(FONT_BODY);
-    let h3: i32 = (header_height + ui_px(6)) + ui_px(24);
-    let content: i32 = maximum(h1, maximum(h2, h3));
-    let mut top: i32;
-    add_decor(panel, Decoration::Card, x, y, width, content + pad_y * 2);
-    top = (y + pad_y) + ((content - h1) / 2);
-    place(panel, (*row).name, x1, top, c1, name_height);
-    place(panel, (*row).description, x1, (top + name_height) + ui_px(5), c1, description_height);
-    top = (y + pad_y) + ((content - h2) / 2);
+    let versions = if version_height > 0 { ui_px(4) + version_height } else { 0 };
+    let h2 = state_height + versions + if message_height > 0 { ui_px(4) + message_height } else { 0 };
+    let content = h1.max(h2).max(icon);
+    let mut top;
     add_decor(
         panel,
-        Decoration::Dot(state_color(row)),
-        x2,
-        (top + ((state_height - dot) / 2)) + ui_px(1),
-        dot,
-        dot,
+        Decoration::ProgramIcon((*(*row).settings).id),
+        columns.icon,
+        y + pad_y + (content - icon) / 2,
+        icon,
+        icon,
     );
-    place(panel, (*row).state_text, (x2 + dot) + ui_px(8), top, (c2 - dot) - ui_px(8), state_height);
-    place(panel, (*row).version, x2, (top + state_height) + ui_px(6), c2, version_height);
-    place(
-        panel,
-        (*row).message_text,
-        x2,
-        (((top + state_height) + ui_px(6)) + version_height) + ui_px(6),
-        c2,
-        message_height,
-    );
-    top = (y + pad_y) + ((content - h3) / 2);
-    place(panel, (*row).monitor_header, x3, top, c3, header_height);
-    place(panel, (*row).monitor, x3, (top + header_height) + ui_px(6), ui_px(96), ui_px(24));
-    place(panel, (*row).auto_header, x4, top, c4, header_height);
-    place(panel, (*row).auto_install, x4, (top + header_height) + ui_px(6), ui_px(96), ui_px(24));
-    content + (pad_y * 2)
+    top = (y + pad_y) + ((content - h1) / 2);
+    place(panel, (*row).name, x1, top, c1, name_height);
+    place(panel, (*row).description, x1, top + name_height + ui_px(3), c1, description_height);
+    top = (y + pad_y) + ((content - h2) / 2);
+    add_decor(panel, Decoration::Dot(state_color(row)), x2, top + (ui_line_height(FONT_BODY) - dot) / 2, dot, dot);
+    place(panel, (*row).state_text, x2 + dot + ui_px(8), top, state_width, state_height);
+    place(panel, (*row).version, x2, top + state_height + ui_px(4), c2, version_height);
+    place(panel, (*row).message_text, x2, top + state_height + versions + ui_px(4), c2, message_height);
+    let switch_height = ui_px(32);
+    let switch_width = ui_px(56);
+    top = y + pad_y + (content - switch_height) / 2;
+    place(panel, (*row).monitor, columns.monitor - switch_width / 2, top, switch_width, switch_height);
+    place(panel, (*row).auto_install, columns.install - switch_width / 2, top, switch_width, switch_height);
+    content + pad_y * 2
 }
 
 unsafe fn layout_updates(panel: *mut Panel, width: i32) {
-    let margin: i32 = ui_px(32);
-    let w: i32 = maximum(width - (margin * 2), ui_px(700));
-    let x: i32 = margin;
-    let mut y: i32 = ui_px(8);
-    let title_height: i32 = ui_line_height(FONT_TITLE);
-    let button_height: i32 = ui_px(32);
-    y += layout_info(panel, &raw mut W.summary, x, y, w) + ui_px(18);
-    let monitored: SIZE = ui_text_size(W.monitored_text);
-    place(panel, W.apps_title, x, y, (w - monitored.cx) - ui_px(20), title_height);
-    place(
-        panel,
-        W.monitored_text,
-        (x + w) - monitored.cx,
-        y + ((title_height - monitored.cy) / 2),
-        monitored.cx,
-        monitored.cy,
-    );
-    y += title_height + ui_px(16);
-    for i in 0..APP_COUNT {
-        y += layout_program(panel, &raw mut W.rows[i as usize], x, y, w) + ui_px(10);
+    let x = ui_px(32);
+    let w = (width - x * 2).max(ui_px(700));
+    let mut y = ui_px(16);
+    let title_height = ui_line_height(FONT_TITLE);
+    let button_height = ui_px(32);
+    if W.summary.open {
+        y += layout_info(panel, &raw mut W.summary, x, y, w) + ui_px(16);
     }
-    y += ui_px(8);
-    let logs_width: i32 = button_width(W.open_logs);
+    let card = add_decor(panel, Decoration::Card, x, y, w, 0);
+    let pad = ui_px(20);
+    let columns = AppColumns {
+        icon: x + pad,
+        name: x + pad + ui_px(54),
+        status: x + (w / 3).clamp(ui_px(260), ui_px(400)),
+        monitor: x + w - ui_px(213),
+        install: x + w - ui_px(84),
+    };
+    let headings = [columns.icon, columns.status, columns.monitor, columns.install];
+    let header = ui_px(42);
+    add_decor(panel, Decoration::ColumnHeader, x + 1, y + 1, w - 2, header - 1);
+    for (i, origin) in headings.into_iter().enumerate() {
+        let label = W.column_headers[i];
+        let size = ui_text_size(label);
+        let left = if i < 2 { origin } else { origin - size.cx / 2 };
+        place(panel, label, left, y + (header - size.cy) / 2, size.cx, size.cy);
+    }
+    y += header;
+    for i in 0..APP_COUNT {
+        let inset = if i == 0 { 1 } else { pad };
+        add_decor(panel, Decoration::Separator, x + inset, y, w - inset * 2, 1);
+        y += layout_program(panel, &raw mut W.rows[i as usize], &columns, y + 1) + 1;
+    }
+    (*panel).decor[card as usize].rect.bottom = y;
+    y += ui_px(22);
+    let logs_width = button_width(W.open_logs) + ui_px(24);
     place(
         panel,
         W.activity_title,
@@ -799,13 +808,20 @@ unsafe fn layout_updates(panel: *mut Panel, width: i32) {
         title_height,
     );
     place(panel, W.open_logs, (x + w) - logs_width, y, logs_width, button_height);
-    y += button_height + ui_px(16);
-    let card: i32 = add_decor(panel, Decoration::Card, x, y, w, 0);
-    let cx: i32 = x + ui_px(16);
-    let cw: i32 = w - ui_px(32);
+    y += button_height + ui_px(12);
+    let card = add_decor(panel, Decoration::Card, x, y, w, 0);
+    let cx = x + pad;
+    let cw = w - pad * 2;
     y += ui_px(16);
     if W.activity_count == 0 {
-        y += place_text(panel, W.empty_activity, cx, y, cw);
+        let size = ui_text_size(W.empty_activity);
+        let icon = ui_px(24);
+        let gap = ui_px(10);
+        let left = x + (w - size.cx - icon - gap) / 2;
+        let height = ui_px(48);
+        add_decor(panel, Decoration::History, left, y + (height - icon) / 2, icon, icon);
+        place(panel, W.empty_activity, left + icon + gap, y + (height - size.cy) / 2, size.cx, size.cy);
+        y += height;
     }
     for i in 0..W.activity_count {
         let row: *mut ActivityRow = &raw mut W.activity_rows[i as usize];
@@ -882,12 +898,9 @@ unsafe fn layout_timing(panel: *mut Panel, controls: *const TimingControls, cx: 
 
 unsafe fn layout_settings(panel: *mut Panel, width: i32) {
     let margin: i32 = ui_px(32);
-    let mut w: i32 = maximum(width - (margin * 2), ui_px(700));
-    if w > ui_px(1000) {
-        w = ui_px(1000);
-    }
+    let w = (width - margin * 2).clamp(ui_px(700), ui_px(1100));
     let x: i32 = maximum((width - w) / 2, margin);
-    let mut y: i32 = ui_px(8);
+    let mut y = ui_px(16);
     let pad: i32 = ui_px(22);
     let cx: i32 = x + pad;
     let cw: i32 = w - (pad * 2);
@@ -899,8 +912,7 @@ unsafe fn layout_settings(panel: *mut Panel, width: i32) {
     let mut card: i32;
     let mut h: i32;
     let mut bx: i32;
-    y += place_text(panel, W.settings_title, x, y, w) + ui_px(12);
-    y += place_text(panel, W.settings_intro, x, y, w) + ui_px(18);
+    y += place_text(panel, W.settings_intro, x, y, w) + ui_px(16);
     // Scheduled updates.
     card = add_decor(panel, Decoration::Card, x, y, w, 0);
     y += pad;
@@ -932,10 +944,18 @@ unsafe fn layout_settings(panel: *mut Panel, width: i32) {
     y += place_text(panel, W.usage_title, cx, y, cw) + ui_px(5);
     y += place_text(panel, W.usage_description, cx, y, cw) + ui_px(16);
     for i in 0..APP_COUNT {
-        place(panel, W.rows[i as usize].usage, cx, y, cw, check_height);
-        y += check_height + ui_px(2);
-        y += place_text(panel, W.rows[i as usize].usage_description, cx + ui_px(28), y, cw - ui_px(28)) + ui_px(8);
+        let usage = W.rows[i as usize].usage;
+        let description = W.rows[i as usize].usage_description;
+        let label_width = ui_px(215);
+        let detail_width = cw - label_width;
+        let detail_height = ui_text_height(description, detail_width);
+        let height = detail_height.max(check_height) + ui_px(14);
+        add_decor(panel, Decoration::Separator, cx, y, cw, 1);
+        place(panel, usage, cx, y + (height - check_height) / 2, label_width, check_height);
+        place(panel, description, cx + label_width, y + (height - detail_height) / 2, detail_width, detail_height);
+        y += height;
     }
+    y += ui_px(8);
     if is_shown(W.pulsarr_key) {
         let key_width: i32 = if cw < ui_px(560) { cw } else { ui_px(560) };
         let find_width: i32 = button_width(W.find_pulsarr_key);
@@ -1114,7 +1134,7 @@ unsafe fn update_scroll_bar(panel: *mut Panel) {
     (*panel).scroll_range = range;
     let mut info: SCROLLINFO = SCROLLINFO {
         cbSize: size_of::<SCROLLINFO>() as u32,
-        fMask: (((SIF_RANGE | SIF_PAGE) | SIF_POS) | SIF_DISABLENOSCROLL),
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
         nMin: 0,
         nMax: maximum((*panel).content_height - 1, 0),
         nPage: client.bottom as u32,
@@ -1157,7 +1177,8 @@ unsafe fn layout_panel(index: i32) {
     (*panel).dirty = false;
     let scroll_before: i32 = (*panel).scroll;
     for _pass in 0..2 {
-        layout_children(panel, client.right, client.bottom, index);
+        // The scrollbar fits in the right margin. Keep columns aligned as it appears and disappears.
+        layout_children(panel, W.layout_size.cx, client.bottom, index);
         let limit: i32 = maximum((*panel).content_height - client.bottom, 0);
         if (*panel).scroll <= limit {
             break;
@@ -1197,52 +1218,57 @@ unsafe fn layout_panel(index: i32) {
     update_scroll_bar(panel);
 }
 
+const HEADER_TOP: i32 = 22;
+const LOGO_SIZE: i32 = 40;
+const TAB_HEIGHT: i32 = 38;
+const TAB_INSET: i32 = 4;
+
+unsafe fn tab_group() -> RECT {
+    let left = ui_px(32);
+    let top = ui_px(HEADER_TOP) + ui_px(LOGO_SIZE) + ui_px(23);
+    let inset = ui_px(TAB_INSET);
+    let width = ui_text_size(W.tabs[0]).cx.max(ui_text_size(W.tabs[1]).cx) + ui_px(72);
+    RECT { left, top, right: left + width * 2 + inset * 3, bottom: top + ui_px(TAB_HEIGHT) + inset * 2 }
+}
+
 unsafe fn layout_window() {
     let mut client: RECT = zeroed();
     GetClientRect(W.window, &raw mut client);
     W.layout_size = SIZE { cx: client.right, cy: client.bottom };
-    let margin: i32 = ui_px(32);
-    let logo: i32 = ui_px(52);
-    let top: i32 = ui_px(28);
-    let title_height: i32 = ui_line_height(FONT_HEADER);
-    let subtitle_height: i32 = ui_line_height(FONT_BODY);
-    let text_x: i32 = (margin + logo) + ui_px(16);
-    let text_top: i32 = top + ((((logo - title_height) - ui_px(3)) - subtitle_height) / 2);
-    let install_width: i32 = button_width(W.install);
-    let check_width: i32 = button_width(W.check);
-    let button_height: i32 = ui_px(32);
-    let buttons_y: i32 = top + ((logo - button_height) / 2);
-    let right: i32 = client.right - margin;
-    place(null_mut(), W.install, right - install_width, buttons_y, install_width, button_height);
+    let margin = ui_px(32);
+    let logo = ui_px(LOGO_SIZE);
+    let top = ui_px(HEADER_TOP);
+    let title_height = ui_line_height(FONT_HEADER);
+    let text_x = margin + logo + ui_px(12);
+    let right = client.right - margin;
+    let count = ui_text_size(W.monitored_text);
     place(
         null_mut(),
-        W.check,
-        ((right - install_width) - ui_px(10)) - check_width,
-        buttons_y,
-        check_width,
-        button_height,
+        W.title,
+        text_x,
+        top + (logo - title_height) / 2,
+        right - count.cx - ui_px(52) - text_x,
+        title_height,
     );
-    place(
-        null_mut(),
-        W.busy_ring,
-        ((((right - install_width) - ui_px(10)) - check_width) - ui_px(10)) - ui_px(22),
-        buttons_y + ((button_height - ui_px(22)) / 2),
-        ui_px(22),
-        ui_px(22),
-    );
-    let text_width: i32 = maximum((((right - install_width) - check_width) - ui_px(70)) - text_x, ui_px(100));
-    place(null_mut(), W.title, text_x, text_top, text_width, title_height);
-    place(null_mut(), W.subtitle, text_x, (text_top + title_height) + ui_px(3), text_width, subtitle_height);
-    let tabs_y: i32 = (top + logo) + ui_px(14);
-    let mut tab_x: i32 = margin;
-    let tab_height: i32 = ui_px(40);
+    place(null_mut(), W.monitored_text, right - count.cx, top + (logo - count.cy) / 2, count.cx, count.cy);
+    let group = tab_group();
+    let inset = ui_px(TAB_INSET);
+    let tab_width = (group.right - group.left - 3 * inset) / 2;
+    let row_y = group.top + inset;
+    let height = ui_px(TAB_HEIGHT);
     for i in 0..2 {
-        let tab_width: i32 = ui_text_size(W.tabs[i as usize]).cx + ui_px(24);
-        place(null_mut(), W.tabs[i as usize], tab_x, tabs_y, tab_width, tab_height);
-        tab_x += tab_width + ui_px(8);
+        let x = group.left + inset + i * (tab_width + inset);
+        place(null_mut(), W.tabs[i as usize], x, row_y, tab_width, height);
     }
+    let install_width = button_width(W.install) + ui_px(32);
+    let check_width = button_width(W.check) + ui_px(32);
+    let check_x = right - install_width - ui_px(10) - check_width;
+    place(null_mut(), W.install, right - install_width, row_y, install_width, height);
+    place(null_mut(), W.check, check_x, row_y, check_width, height);
+    let ring = ui_px(20);
+    place(null_mut(), W.busy_ring, check_x - ui_px(32), row_y + (height - ring) / 2, ring, ring);
     let footer_height: i32 = (ui_px(12) * 2) + ui_line_height(FONT_CAPTION);
-    let panel_top: i32 = (tabs_y + tab_height) + ui_px(6);
+    let panel_top = group.bottom;
     let panel_height: i32 = maximum((client.bottom - footer_height) - panel_top, 0);
     // The tabs only change size, so their pictures stay where they are and can be kept.
     for i in 0..2 {
@@ -1268,9 +1294,9 @@ unsafe fn layout_footer() {
     place(
         null_mut(),
         W.next_run_text,
-        margin,
+        margin + ui_px(24),
         footer_y,
-        maximum(((client.cx - (margin * 2)) - background.cx) - ui_px(20), ui_px(50)),
+        maximum(((client.cx - (margin * 2)) - background.cx) - ui_px(44), ui_px(50)),
         ui_line_height(FONT_CAPTION),
     );
     place(
@@ -1298,6 +1324,10 @@ unsafe fn layout_all() {
 // hidden panels dirty until selected, and coalesce changes to the visible one.
 unsafe fn request_layout(control: *mut void) {
     if W.initializing || W.window.is_null() {
+        return;
+    }
+    if control == W.monitored_text {
+        layout_window();
         return;
     }
     if control == W.background_text {
@@ -1417,6 +1447,16 @@ unsafe fn paint_panel(panel: *mut Panel) {
                     ui_px(18),
                     severity,
                 );
+            }
+            Decoration::ProgramIcon(id) => ui_program_icon(dc, rect, id),
+            Decoration::ColumnHeader => {
+                ui_round_rect(dc, &rect, ui_px(7), (*theme).surface[SURFACE_COLUMNS as usize], 0, false);
+                rect.top += ui_px(8);
+                FillRect(dc, &rect, ui_surface_brush(SURFACE_COLUMNS));
+            }
+            Decoration::History => draw_symbol(dc, rect, w!("\u{E81C}"), (*theme).text_secondary, FONT_SYMBOL),
+            Decoration::Separator => {
+                FillRect(dc, &rect, ui_stroke_brush());
             }
             Decoration::Dot(color) => {
                 ui_circle(dc, rect.left, rect.top, rect.right - rect.left, color);
@@ -1709,7 +1749,7 @@ unsafe fn refresh_schedule_text() {
     let mut text: [u16; 200] = [0; 200];
     let mut when: [u16; 120] = [0; 120];
     if !(*W.settings).schedule_enabled {
-        write_message(text.as_mut_ptr(), 200, "Schedule is off. You can check for updates at any time.");
+        write_message(text.as_mut_ptr(), 200, "Scheduled checks are off");
     } else if (*W.settings).next_run.has {
         time_format_local(
             (*W.settings).next_run.ticks,
@@ -1754,7 +1794,11 @@ unsafe fn refresh_preferences() {
     enable(W.start_minimized, is_checked(W.tray_toggle));
     set_text(
         W.background_text,
-        if is_checked(W.tray_toggle) { w!("Close to tray is on") } else { w!("Closing the window exits the app") },
+        if is_checked(W.tray_toggle) {
+            w!("Close to tray enabled")
+        } else {
+            w!("Closing the window exits the app")
+        },
     );
     for i in 0..APP_COUNT {
         if (*(W.rows[i as usize].settings)).enabled {
@@ -1766,7 +1810,7 @@ unsafe fn refresh_preferences() {
     wide_format(
         text.as_mut_ptr(),
         80,
-        &[Number(count), Text(w!(" of ")), Number(APP_COUNT), Text(w!(" monitored"))],
+        &[Number(count), Text(w!(" of ")), Number(APP_COUNT), Text(w!(" apps monitored"))],
     );
     set_text(W.monitored_text, text.as_ptr());
     refresh_pulsarr_key_panel();
@@ -3183,9 +3227,14 @@ unsafe fn paint_window() {
     let previous: *mut void = SelectObject(dc, bitmap);
     SetViewportOrgEx(dc, -paint.rcPaint.left, -paint.rcPaint.top, null_mut());
     FillRect(dc, &raw mut paint.rcPaint, ui_surface_brush(SURFACE_PAGE));
-    let lx: i32 = ui_px(32);
-    let ly: i32 = ui_px(28);
-    let ls: i32 = ui_px(52);
+    if !W.tabs[1].is_null() {
+        let group = tab_group();
+        let theme = ui_theme();
+        ui_round_rect(dc, &group, ui_px(12), (*theme).surface[SURFACE_TABS as usize], (*theme).card_stroke, true);
+    }
+    let lx = ui_px(32);
+    let ly = ui_px(HEADER_TOP);
+    let ls = ui_px(LOGO_SIZE);
     if (((paint.rcPaint.left < (lx + ls)) && (paint.rcPaint.right > lx)) && (paint.rcPaint.top < (ly + ls)))
         && (paint.rcPaint.bottom > ly)
     {
@@ -3199,6 +3248,8 @@ unsafe fn paint_window() {
         bottom: ((client.bottom - footer_height) + 1),
     };
     FillRect(dc, &raw mut border, ui_stroke_brush());
+    let clock = RECT { left: lx, top: border.bottom, right: lx + ui_px(18), bottom: client.bottom };
+    draw_symbol(dc, clock, w!("\u{E823}"), (*ui_theme()).text_secondary, FONT_SYMBOL);
     SetViewportOrgEx(dc, 0, 0, null_mut());
     BitBlt(target, paint.rcPaint.left, paint.rcPaint.top, pw, ph, dc, 0, 0, SRCCOPY);
     SelectObject(dc, previous);
@@ -3440,36 +3491,38 @@ unsafe fn add_items(combo: *mut void, items: &[*const u16]) {
 
 unsafe fn create_updates_tab(parent: *mut void) {
     let mut name: [u16; 160] = [0; 160];
-    create_info(&raw mut W.summary, parent, "Ready when you are", "Check now, or enable a schedule in Settings. Scheduled runs install updates only for apps with Automatic install turned on.");
-    W.apps_title = label(parent, "Your applications", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
-    W.monitored_text = label(parent, "", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    create_info(&raw mut W.summary, parent, "", "");
+    W.summary.open = false;
+    W.column_headers = ["Application", "Update status", "Monitor", "Automatic install"]
+        .map(|caption| label(parent, caption, FONT_CAPTION_STRONG, TEXT_SECONDARY, SURFACE_COLUMNS));
     for i in 0..APP_COUNT {
         let row: *mut ProgramRow = &raw mut W.rows[i as usize];
         let id: i32 = i;
         (*row).settings = program(id);
         (*row).editable = true;
         (*row).state = STATE_NOT_CHECKED;
-        str_copy((&raw mut (*row).installed).cast::<u16>(), VERN, w!("Not checked"));
-        str_copy((&raw mut (*row).available).cast::<u16>(), VERN, w!("Not checked"));
-        write_message((&raw mut (*row).message).cast::<u16>(), MSGN, "Ready to check for updates.");
         (*row).name = ui_label(parent, app_name(id), FONT_SUBTITLE, TEXT_PRIMARY, SURFACE_CARD);
         (*row).description = ui_label(parent, app_description(id), FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        (*row).state_text = label(parent, "", FONT_STRONG, TEXT_PRIMARY, SURFACE_CARD);
+        (*row).state_text = label(parent, "", FONT_BODY, TEXT_SECONDARY, SURFACE_CARD);
         (*row).version = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
         (*row).message_text = label(parent, "", FONT_CAPTION, TEXT_SECONDARY, SURFACE_CARD);
-        (*row).monitor_header = label(parent, "Monitor", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
         wide_format(name.as_mut_ptr(), 160, &[Text(w!("Monitor ")), Text(app_name(id))]);
-        (*row).monitor = ui_button(parent, ID_MONITOR + i, name.as_ptr(), BUTTON_SWITCH, SURFACE_CARD);
-        (*row).auto_header = label(parent, "Automatic install", FONT_BODY, TEXT_PRIMARY, SURFACE_CARD);
+        (*row).monitor = ui_button(parent, ID_MONITOR + i, name.as_ptr(), BUTTON_TABLE_SWITCH, SURFACE_CARD);
         wide_format(name.as_mut_ptr(), 160, &[Text(w!("Automatically install updates for ")), Text(app_name(id))]);
-        (*row).auto_install = ui_button(parent, ID_AUTO_INSTALL + i, name.as_ptr(), BUTTON_SWITCH, SURFACE_CARD);
+        (*row).auto_install =
+            ui_button(parent, ID_AUTO_INSTALL + i, name.as_ptr(), BUTTON_TABLE_SWITCH, SURFACE_CARD);
+        ui_add_tooltip((*row).monitor, w!("Monitor this app for updates"));
+        ui_add_tooltip(
+            (*row).auto_install,
+            w!("Install available updates during automatic or Check & install runs"),
+        );
         set_checked((*row).monitor, (*(*row).settings).enabled);
         set_checked((*row).auto_install, !app_is_development() && (*(*row).settings).auto_install);
     }
     W.activity_title = label(parent, "Recent activity", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
-    W.open_logs = ui_button(parent, ID_OPEN_LOGS, w!("Open log folder"), BUTTON_STANDARD, SURFACE_PAGE);
+    W.open_logs = ui_button(parent, ID_OPEN_LOGS, w!("Open log folder"), BUTTON_LOGS, SURFACE_PAGE);
     W.empty_activity =
-        label(parent, "Your checks and update results will appear here.", FONT_BODY, TEXT_SECONDARY, SURFACE_CARD);
+        label(parent, "Your update history will appear here.", FONT_BODY, TEXT_SECONDARY, SURFACE_CARD);
 }
 
 unsafe fn create_timing(
@@ -3581,8 +3634,13 @@ unsafe fn create_settings_tab(parent: *mut void) {
         (size_of::<u32>() / size_of::<u16>()) as i32,
     );
     W.first_day = ((first_day + 1) % 7) as i32;
-    W.settings_title = label(parent, "Make it run your way", FONT_TITLE, TEXT_PRIMARY, SURFACE_PAGE);
-    W.settings_intro = label(parent, "Preferences and automatically found keys save themselves. Use Save connections after entering details by hand.", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    W.settings_intro = label(
+        parent,
+        "Settings save automatically. Use Save connections for details you enter manually.",
+        FONT_BODY,
+        TEXT_SECONDARY,
+        SURFACE_PAGE,
+    );
     W.schedule_title = label(parent, "Scheduled updates", FONT_SUBTITLE, TEXT_PRIMARY, card);
     W.schedule_description = label(
         parent,
@@ -3595,13 +3653,13 @@ unsafe fn create_settings_tab(parent: *mut void) {
     create_timing(&raw mut W.schedule_timing, parent, &raw mut (*W.settings).schedule, ID_SCHEDULE_TIMING);
     W.schedule_detail = label(parent, "", FONT_BODY, TEXT_SECONDARY, card);
     W.schedule_check_now = ui_button(parent, ID_SCHEDULE_CHECK_NOW, w!("Check now"), BUTTON_STANDARD, card);
-    W.schedule_note = label(parent, "The app must be running for scheduled checks. Missed checks run when it is next available. Updates may briefly interrupt playback or downloads unless you turn on Wait while apps are in use below.", FONT_CAPTION, TEXT_SECONDARY, card);
+    W.schedule_note = label(parent, "Keep the updater running for scheduled checks. Missed checks run when it reopens. To avoid interrupting playback or downloads, choose which apps to wait for below.", FONT_CAPTION, TEXT_SECONDARY, card);
     W.usage_title = label(parent, "Wait while apps are in use", FONT_SUBTITLE, TEXT_PRIMARY, card);
-    W.usage_description = label(parent, "Automatic installs skip a checked app while it is busy and try again in about 30 minutes. Checking for updates is not affected.", FONT_BODY, TEXT_SECONDARY, card);
+    W.usage_description = label(parent, "If a selected app is busy, automatic installation waits about 30 minutes before retrying. Update checks continue as usual.", FONT_BODY, TEXT_SECONDARY, card);
     for i in 0..APP_COUNT {
         W.rows[i as usize].usage = ui_button(parent, ID_USAGE + i, app_name(i), BUTTON_CHECK, card);
         W.rows[i as usize].usage_description =
-            ui_label(parent, app_usage_description(i), FONT_CAPTION, TEXT_SECONDARY, card);
+            ui_label(parent, app_usage_description(i), FONT_BODY, TEXT_SECONDARY, card);
         set_checked(W.rows[i as usize].usage, (*(W.rows[i as usize].settings)).wait_while_in_use);
     }
     if (*program(APP_PULSARR)).api_key[0] != 0 {
@@ -3828,12 +3886,12 @@ pub(crate) unsafe fn main_window_create(
     }
     ui_set_dpi(GetDpiForWindow(W.window));
     W.title = label(W.window, "Media Center Updater", FONT_HEADER, TEXT_PRIMARY, SURFACE_PAGE);
-    W.subtitle = label(W.window, "Keep your media services up to date.", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
+    W.monitored_text = label(W.window, "", FONT_BODY, TEXT_SECONDARY, SURFACE_PAGE);
     W.busy_ring = ui_spinner(W.window, SURFACE_PAGE);
-    W.check = ui_button(W.window, ID_CHECK, w!("Check for updates"), BUTTON_STANDARD, SURFACE_PAGE);
-    W.install = ui_button(W.window, ID_INSTALL, w!("Check & install"), BUTTON_ACCENT, SURFACE_PAGE);
-    W.tabs[0] = ui_button(W.window, ID_TAB_UPDATES, w!("Updates"), BUTTON_TAB, SURFACE_PAGE);
-    W.tabs[1] = ui_button(W.window, ID_TAB_SETTINGS, w!("Settings"), BUTTON_TAB, SURFACE_PAGE);
+    W.check = ui_button(W.window, ID_CHECK, w!("Check for updates"), BUTTON_SCAN, SURFACE_PAGE);
+    W.install = ui_button(W.window, ID_INSTALL, w!("Check & install"), BUTTON_INSTALL, SURFACE_PAGE);
+    W.tabs[0] = ui_button(W.window, ID_TAB_UPDATES, w!("Updates"), BUTTON_UPDATES_TAB, SURFACE_TABS);
+    W.tabs[1] = ui_button(W.window, ID_TAB_SETTINGS, w!("Settings"), BUTTON_SETTINGS_TAB, SURFACE_TABS);
     for i in 0..2 {
         let panel: *mut void = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -3951,6 +4009,18 @@ pub(crate) unsafe fn main_window_handle_message(message: *mut MSG) -> bool {
             && (SendMessageW((*message).hwnd, CB_GETDROPPEDSTATE, 0, 0) == 0)
         {
             (*message).hwnd = W.panels[W.tab as usize].window;
+        }
+    }
+    if (*message).message == WM_KEYDOWN {
+        let key = (*message).wParam;
+        let on_tab = (*message).hwnd == W.tabs[0] || (*message).hwnd == W.tabs[1];
+        if (on_tab && (key == VK_LEFT as usize || key == VK_RIGHT as usize))
+            || (key == VK_TAB as usize && GetKeyState(VK_CONTROL as i32) < 0)
+        {
+            let next = if key == VK_TAB as usize { 1 - W.tab } else { i32::from((*message).hwnd == W.tabs[0]) };
+            select_tab(next);
+            SetFocus(W.tabs[next as usize]);
+            return true;
         }
     }
     let handled: bool = IsDialogMessageW(W.window, message) != 0;

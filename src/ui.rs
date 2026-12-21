@@ -207,9 +207,12 @@ pub(crate) unsafe fn ui_set_dpi(value: u32) {
         FontSpec { size: 14, weight: 600 },
         FontSpec { size: 12, weight: 400 },
         FontSpec { size: 12, weight: 600 },
-        FontSpec { size: 17, weight: 600 },
-        FontSpec { size: 20, weight: 600 },
-        FontSpec { size: 26, weight: 600 },
+        FontSpec { size: 16, weight: 600 },
+        FontSpec { size: 18, weight: 600 },
+        FontSpec { size: 23, weight: 600 },
+        FontSpec { size: 15, weight: 600 },
+        FontSpec { size: 16, weight: 400 },
+        FontSpec { size: 21, weight: 400 },
     ];
     DPI = if value != 0 { value } else { 96 };
     for i in 0..SMALL_SIZES as i32 {
@@ -234,7 +237,7 @@ pub(crate) unsafe fn ui_set_dpi(value: u32) {
             CLIP_DEFAULT_PRECIS as u32,
             CLEARTYPE_QUALITY as u32,
             (DEFAULT_PITCH as i32 | FF_DONTCARE as i32) as u32,
-            w!("Segoe UI"),
+            if matches!(i, FONT_SYMBOL | FONT_PROGRAM_SYMBOL) { w!("Segoe MDL2 Assets") } else { w!("Segoe UI") },
         );
         let mut metrics: TEXTMETRICW = zeroed();
         let previous: *mut void = SelectObject(dc, FONTS[i as usize]);
@@ -266,33 +269,37 @@ pub(crate) unsafe fn ui_system_uses_dark() -> bool {
 pub(crate) unsafe fn ui_set_theme(dark: bool) {
     THEME.dark = dark;
     if dark {
-        THEME.surface[SURFACE_PAGE as usize] = rgb(32, 32, 32);
-        THEME.surface[SURFACE_CARD as usize] = rgb(43, 43, 43);
-        THEME.surface[SURFACE_INFO as usize] = rgb(39, 39, 39);
-        THEME.surface[SURFACE_SUCCESS as usize] = rgb(57, 61, 27);
-        THEME.surface[SURFACE_WARNING as usize] = rgb(67, 53, 25);
-        THEME.surface[SURFACE_ERROR as usize] = rgb(68, 39, 38);
-        THEME.severity[NOTICE_INFO as usize] = rgb(96, 205, 255);
-        THEME.severity[NOTICE_SUCCESS as usize] = rgb(108, 203, 95);
-        THEME.severity[NOTICE_WARNING as usize] = rgb(252, 225, 0);
-        THEME.severity[NOTICE_ERROR as usize] = rgb(255, 153, 164);
-        THEME.card_stroke = rgb(58, 58, 58);
-        THEME.text = rgb(255, 255, 255);
-        THEME.text_secondary = rgb(200, 200, 200);
-        THEME.text_disabled = rgb(120, 120, 120);
-        THEME.accent = rgb(96, 205, 255);
-        THEME.accent_hot = rgb(90, 189, 233);
-        THEME.accent_text = rgb(0, 0, 0);
-        THEME.control = rgb(55, 55, 55);
-        THEME.control_hot = rgb(62, 62, 62);
-        THEME.control_pressed = rgb(48, 48, 48);
-        THEME.control_stroke = rgb(72, 72, 72);
-        THEME.field = rgb(31, 31, 31);
-        THEME.field_stroke = rgb(96, 96, 96);
+        THEME.surface[SURFACE_TABS as usize] = rgb(28, 32, 42);
+        THEME.surface[SURFACE_COLUMNS as usize] = rgb(32, 37, 48);
+        THEME.surface[SURFACE_PAGE as usize] = rgb(17, 20, 27);
+        THEME.surface[SURFACE_CARD as usize] = rgb(26, 30, 39);
+        THEME.surface[SURFACE_INFO as usize] = rgb(30, 44, 67);
+        THEME.surface[SURFACE_SUCCESS as usize] = rgb(23, 52, 46);
+        THEME.surface[SURFACE_WARNING as usize] = rgb(61, 47, 29);
+        THEME.surface[SURFACE_ERROR as usize] = rgb(64, 35, 43);
+        THEME.severity[NOTICE_INFO as usize] = rgb(130, 176, 255);
+        THEME.severity[NOTICE_SUCCESS as usize] = rgb(77, 210, 157);
+        THEME.severity[NOTICE_WARNING as usize] = rgb(252, 194, 90);
+        THEME.severity[NOTICE_ERROR as usize] = rgb(255, 145, 160);
+        THEME.card_stroke = rgb(45, 51, 64);
+        THEME.text = rgb(242, 244, 250);
+        THEME.text_secondary = rgb(166, 177, 197);
+        THEME.text_disabled = rgb(131, 142, 163);
+        THEME.accent = rgb(59, 105, 225);
+        THEME.accent_hot = rgb(68, 115, 234);
+        THEME.accent_text = rgb(255, 255, 255);
+        THEME.control = rgb(35, 41, 53);
+        THEME.control_hot = rgb(48, 55, 71);
+        THEME.control_pressed = rgb(32, 37, 48);
+        THEME.control_stroke = rgb(62, 70, 87);
+        THEME.field = rgb(19, 23, 31);
+        THEME.field_stroke = rgb(76, 87, 108);
     } else {
-        THEME.surface[SURFACE_PAGE as usize] = rgb(243, 243, 243);
-        THEME.surface[SURFACE_CARD as usize] = rgb(251, 251, 251);
-        THEME.surface[SURFACE_INFO as usize] = rgb(249, 249, 249);
+        THEME.surface[SURFACE_TABS as usize] = rgb(230, 235, 244);
+        THEME.surface[SURFACE_COLUMNS as usize] = rgb(236, 240, 248);
+        THEME.surface[SURFACE_PAGE as usize] = rgb(245, 247, 251);
+        THEME.surface[SURFACE_CARD as usize] = rgb(255, 255, 255);
+        THEME.surface[SURFACE_INFO as usize] = rgb(228, 241, 255);
         THEME.surface[SURFACE_SUCCESS as usize] = rgb(223, 246, 221);
         THEME.surface[SURFACE_WARNING as usize] = rgb(255, 244, 206);
         THEME.surface[SURFACE_ERROR as usize] = rgb(253, 231, 233);
@@ -300,12 +307,12 @@ pub(crate) unsafe fn ui_set_theme(dark: bool) {
         THEME.severity[NOTICE_SUCCESS as usize] = rgb(15, 123, 15);
         THEME.severity[NOTICE_WARNING as usize] = rgb(157, 93, 0);
         THEME.severity[NOTICE_ERROR as usize] = rgb(196, 43, 28);
-        THEME.card_stroke = rgb(226, 226, 226);
-        THEME.text = rgb(26, 26, 26);
-        THEME.text_secondary = rgb(96, 96, 96);
+        THEME.card_stroke = rgb(211, 220, 231);
+        THEME.text = rgb(25, 35, 50);
+        THEME.text_secondary = rgb(76, 91, 111);
         THEME.text_disabled = rgb(160, 160, 160);
-        THEME.accent = rgb(0, 95, 184);
-        THEME.accent_hot = rgb(26, 111, 191);
+        THEME.accent = rgb(41, 91, 213);
+        THEME.accent_hot = rgb(30, 75, 192);
         THEME.accent_text = rgb(255, 255, 255);
         THEME.control = rgb(253, 253, 253);
         THEME.control_hot = rgb(246, 246, 246);
@@ -398,9 +405,17 @@ pub(crate) unsafe fn ui_label(
 
 #[inline(never)]
 pub(crate) unsafe fn ui_button(parent: *mut void, id: i32, text: *const u16, kind: i32, surface: i32) -> *mut void {
-    let style: u32 = WS_TABSTOP
-        | (if (kind == BUTTON_SWITCH) || (kind == BUTTON_CHECK) { BS_AUTOCHECKBOX } else { BS_PUSHBUTTON }) as u32;
-    let font: i32 = if kind == BUTTON_TAB { FONT_STRONG } else { FONT_BODY };
+    let style = WS_TABSTOP
+        | (if matches!(kind, BUTTON_SWITCH | BUTTON_TABLE_SWITCH | BUTTON_CHECK) {
+            BS_AUTOCHECKBOX
+        } else {
+            BS_PUSHBUTTON
+        }) as u32;
+    let font = match kind {
+        BUTTON_UPDATES_TAB | BUTTON_SETTINGS_TAB => FONT_TAB,
+        BUTTON_SCAN | BUTTON_INSTALL => FONT_STRONG,
+        _ => FONT_BODY,
+    };
     create_control(w!("BUTTON"), text, style, parent, id, font, control_data(TAG_BUTTON, font, kind, surface))
 }
 
@@ -934,6 +949,47 @@ pub(crate) unsafe fn ui_on_draw_item(item: *const DRAWITEMSTRUCT) -> bool {
     true
 }
 
+pub(crate) unsafe fn draw_symbol(dc: *mut void, mut rect: RECT, symbol: *const u16, color: u32, font: i32) {
+    let old = SelectObject(dc, FONTS[font as usize]);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    DrawTextW(dc, symbol, 1, &raw mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+pub(crate) unsafe fn ui_program_icon(dc: *mut void, rect: RECT, id: i32) {
+    // Windows media symbols, in the same order as the monitored applications.
+    let (symbol, tint) = match id {
+        APP_PLEX => (w!("\u{E768}"), rgb(246, 166, 36)),
+        APP_SABNZBD => (w!("\u{E896}"), rgb(52, 201, 156)),
+        APP_RADARR => (w!("\u{E8B2}"), rgb(250, 202, 76)),
+        APP_SONARR => (w!("\u{E7F4}"), rgb(77, 193, 255)),
+        _ => (w!("\u{E734}"), rgb(185, 149, 255)),
+    };
+    let fill = blend(THEME.surface[SURFACE_CARD as usize], tint, 14);
+    ui_round_rect(dc, &rect, ui_px(9), fill, 0, false);
+    draw_symbol(dc, rect, symbol, if THEME.dark { tint } else { blend(tint, THEME.text, 46) }, FONT_PROGRAM_SYMBOL);
+}
+
+unsafe fn draw_icon_button(dc: *mut void, rect: RECT, text: *const u16, kind: i32, color: u32) {
+    let symbol = match kind {
+        BUTTON_UPDATES_TAB => w!("\u{E895}"),
+        BUTTON_SETTINGS_TAB => w!("\u{E713}"),
+        BUTTON_SCAN => w!("\u{E721}"),
+        BUTTON_INSTALL => w!("\u{E896}"),
+        _ => w!("\u{E838}"),
+    };
+    let mut extent: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, text, wide_len(text) as i32, &raw mut extent);
+    let icon = ui_px(18);
+    let gap = ui_px(8);
+    let left = (rect.right - extent.cx - icon - gap) / 2;
+    draw_symbol(dc, RECT { left, right: left + icon, ..rect }, symbol, color, FONT_SYMBOL);
+    let mut label = RECT { left: left + icon + gap, ..rect };
+    SetTextColor(dc, color);
+    DrawTextW(dc, text, -1, &raw mut label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
 unsafe fn draw_button(button: *mut void, target: *mut void, state: u32, data: isize) {
     const CHECK: [f32; 6] = [0.26, 0.52, 0.42, 0.68, 0.75, 0.32];
     let mut rect: RECT = zeroed();
@@ -952,10 +1008,10 @@ unsafe fn draw_button(button: *mut void, target: *mut void, state: u32, data: is
     let focused: bool = ((state & CDIS_FOCUS) != 0)
         && ((SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize) == 0);
     let mut image: *mut SwitchImage = null_mut();
-    if (((((kind == BUTTON_SWITCH) && (data_surface(data) == SURFACE_CARD)) && (data_font(data) == FONT_BODY))
-        && ((state & ((CDIS_HOT | CDIS_FOCUS) | CDIS_SELECTED)) == 0))
-        && (width <= 512))
-        && (height <= 128)
+    if kind == BUTTON_TABLE_SWITCH
+        && state & (CDIS_HOT | CDIS_FOCUS | CDIS_SELECTED) == 0
+        && width <= 512
+        && height <= 128
     {
         image = &raw mut SWITCH_IMAGES[disabled as usize][checked as usize];
         if ((!(*image).dc.is_null() && ((*image).width == width)) && ((*image).height == height))
@@ -984,109 +1040,86 @@ unsafe fn draw_button(button: *mut void, target: *mut void, state: u32, data: is
     SetBkMode(dc, TRANSPARENT as i32);
     'case1: {
         match kind {
-            BUTTON_STANDARD => {
-                ui_round_rect(
-                    dc,
-                    &raw mut rect,
-                    ui_px(4),
-                    if pressed {
-                        THEME.control_pressed
-                    } else {
-                        if hot {
-                            THEME.control_hot
-                        } else {
-                            THEME.control
-                        }
-                    },
-                    THEME.control_stroke,
-                    true,
-                );
-                SetTextColor(dc, text_color);
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    -1,
-                    &raw mut rect,
-                    ((DT_CENTER | DT_VCENTER) | DT_SINGLELINE) | DT_NOPREFIX,
-                );
-            }
-            BUTTON_ACCENT => {
-                if disabled {
-                    ui_round_rect(dc, &raw mut rect, ui_px(4), THEME.control, THEME.control_stroke, true);
-                } else {
-                    ui_round_rect(
-                        dc,
-                        &raw mut rect,
-                        ui_px(4),
-                        if pressed || hot { THEME.accent_hot } else { THEME.accent },
-                        0,
-                        false,
-                    );
-                }
-                SetTextColor(dc, if disabled { THEME.text_disabled } else { THEME.accent_text });
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    -1,
-                    &raw mut rect,
-                    ((DT_CENTER | DT_VCENTER) | DT_SINGLELINE) | DT_NOPREFIX,
-                );
-            }
-            BUTTON_SWITCH => {
-                let mut track: RECT = RECT {
-                    left: 0,
-                    top: ((height - ui_px(20)) / 2),
-                    right: ui_px(40),
-                    bottom: (((height - ui_px(20)) / 2) + ui_px(20)),
-                };
-                let on_color: u32 = if disabled {
-                    THEME.text_disabled
-                } else {
-                    if hot {
+            BUTTON_STANDARD | BUTTON_ACCENT | BUTTON_SCAN | BUTTON_INSTALL | BUTTON_LOGS => {
+                let primary = matches!(kind, BUTTON_ACCENT | BUTTON_INSTALL) && !disabled;
+                let fill = if primary {
+                    if pressed || hot {
                         THEME.accent_hot
                     } else {
                         THEME.accent
                     }
-                };
-                let off_color: u32 = if disabled { THEME.text_disabled } else { THEME.text_secondary };
-                let knob: i32 = ui_px(if hot || pressed { 14 } else { 12 });
-                if checked {
-                    ui_round_rect(dc, &raw mut track, ui_px(10), on_color, 0, false);
+                } else if pressed {
+                    THEME.control_pressed
+                } else if hot {
+                    THEME.control_hot
                 } else {
-                    ui_round_rect(
+                    THEME.control
+                };
+                let color = if primary { THEME.accent_text } else { text_color };
+                if kind != BUTTON_LOGS || hot || pressed {
+                    ui_round_rect(dc, &rect, ui_px(7), fill, THEME.control_stroke, !primary && kind != BUTTON_LOGS);
+                }
+                if matches!(kind, BUTTON_SCAN | BUTTON_INSTALL | BUTTON_LOGS) {
+                    draw_icon_button(
                         dc,
-                        &raw mut track,
-                        ui_px(10),
-                        THEME.surface[data_surface(data) as usize],
-                        off_color,
-                        true,
+                        rect,
+                        text.as_ptr(),
+                        kind,
+                        if kind == BUTTON_LOGS { THEME.severity[NOTICE_INFO as usize] } else { color },
+                    );
+                } else {
+                    SetTextColor(dc, color);
+                    DrawTextW(
+                        dc,
+                        text.as_ptr(),
+                        -1,
+                        &raw mut rect,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
                 }
+            }
+            BUTTON_SWITCH | BUTTON_TABLE_SWITCH => {
+                let compact = kind == BUTTON_TABLE_SWITCH;
+                let w = ui_px(38);
+                let h = ui_px(21);
+                let left = if compact { (width - w) / 2 } else { 0 };
+                let top = (height - h) / 2;
+                let track = RECT { left, top, right: left + w, bottom: top + h };
+                let surface = THEME.surface[data_surface(data) as usize];
+                let fill = if checked {
+                    if hot || pressed {
+                        THEME.accent_hot
+                    } else {
+                        THEME.accent
+                    }
+                } else {
+                    blend(surface, THEME.text_secondary, if hot || pressed { 62 } else { 43 })
+                };
+                let knob = h - 2 * ui_px(if pressed { 2 } else { 3 });
+                let inset = (h - knob) / 2;
+                let knob_x = if checked { track.right - inset - knob } else { left + inset };
+                ui_round_rect(dc, &track, h / 2, if disabled { blend(surface, fill, 58) } else { fill }, 0, false);
                 ui_circle(
                     dc,
-                    if checked {
-                        (track.right - ui_px(10)) - (knob / 2)
-                    } else {
-                        (track.left + ui_px(10)) - (knob / 2)
-                    },
-                    track.top + ((ui_px(20) - knob) / 2),
+                    knob_x,
+                    top + inset,
                     knob,
-                    if checked { THEME.accent_text } else { off_color },
+                    if disabled { THEME.text_disabled } else { THEME.accent_text },
                 );
-                let mut label: RECT =
-                    RECT { left: (track.right + ui_px(12)), top: 0, right: width, bottom: height };
-                SetTextColor(dc, text_color);
-                DrawTextW(
-                    dc,
-                    if checked { w!("On") } else { w!("Off") },
-                    -1,
-                    &raw mut label,
-                    ((DT_LEFT | DT_VCENTER) | DT_SINGLELINE) | DT_NOPREFIX,
-                );
-                break 'case1;
+                if !compact {
+                    let mut label = RECT { left: track.right + ui_px(10), ..rect };
+                    SetTextColor(dc, text_color);
+                    DrawTextW(
+                        dc,
+                        if checked { w!("On") } else { w!("Off") },
+                        -1,
+                        &raw mut label,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
             }
             BUTTON_CHECK => {
-                let size: i32 = ui_px(20);
+                let size = ui_px(20);
                 let mut box_value: RECT = RECT {
                     left: 0,
                     top: ((height - size) / 2),
@@ -1147,28 +1180,28 @@ unsafe fn draw_button(button: *mut void, target: *mut void, state: u32, data: is
                 );
                 break 'case1;
             }
-            BUTTON_TAB => {
-                let selected: bool = (data & FLAG_SELECTED) != 0;
-                let mut extent: SIZE = zeroed();
-                GetTextExtentPoint32W(dc, text.as_ptr(), wide_len(text.as_ptr()) as i32, &raw mut extent);
-                SetTextColor(dc, if selected || hot { THEME.text } else { THEME.text_secondary });
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    -1,
-                    &raw mut rect,
-                    ((DT_CENTER | DT_VCENTER) | DT_SINGLELINE) | DT_NOPREFIX,
-                );
-                if selected {
-                    let mut bar: RECT = RECT {
-                        left: ((width - extent.cx) / 2),
-                        top: (height - ui_px(4)),
-                        right: ((width + extent.cx) / 2),
-                        bottom: (height - ui_px(1)),
+            BUTTON_UPDATES_TAB | BUTTON_SETTINGS_TAB => {
+                let selected = data & FLAG_SELECTED != 0;
+                if selected || hot || pressed {
+                    let fill = if selected {
+                        if pressed || hot {
+                            THEME.accent_hot
+                        } else {
+                            THEME.accent
+                        }
+                    } else {
+                        THEME.control_hot
                     };
-                    ui_round_rect(dc, &raw mut bar, ui_px(2), THEME.accent, 0, false);
+                    ui_round_rect(dc, &rect, ui_px(8), fill, 0, false);
                 }
-                break 'case1;
+                let color = if selected {
+                    THEME.accent_text
+                } else if hot {
+                    THEME.text
+                } else {
+                    THEME.text_secondary
+                };
+                draw_icon_button(dc, rect, text.as_ptr(), kind, color);
             }
             _ => {}
         }
@@ -1176,7 +1209,10 @@ unsafe fn draw_button(button: *mut void, target: *mut void, state: u32, data: is
     if focused {
         let graphics: *mut GpGraphics = begin_shapes(dc);
         if !graphics.is_null() {
-            let path: *mut GpPath = round_path(1.0, 1.0, width as f32 - 2.0, height as f32 - 2.0, ui_px(5) as f32);
+            let is_tab = matches!(kind, BUTTON_UPDATES_TAB | BUTTON_SETTINGS_TAB);
+            let inset = if is_tab { ui_px(4) as f32 } else { 1.0 };
+            let path =
+                round_path(inset, inset, width as f32 - 2.0 * inset, height as f32 - 2.0 * inset, ui_px(5) as f32);
             let pen: *mut GpPen = round_pen(THEME.text, if ui_px(2) as f32 > 2.0 { 2.0 } else { ui_px(2) as f32 });
             GdipDrawPath(graphics, pen, path);
             GdipDeletePen(pen);

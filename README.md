@@ -2,11 +2,13 @@
 
 <h1 align="center">Media Center Updater</h1>
 
-<p align="center"><strong>Current version: 0.4.9</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
+<p align="center"><strong>Current version: 0.4.10</strong> · <a href="https://github.com/bommerts/Media-Center-Updater/releases/latest">Download the installer</a></p>
 
 A Windows app that keeps the software on a home media server up to date. It checks for and installs updates for **Plex Media Server**, **SABnzbd**, **Radarr**, **Sonarr**, and **Pulsarr**, either when you click a button or on a schedule.
 
 ![Media Center Updater showing Plex Media Server, SABnzbd, Radarr, Sonarr, and Pulsarr with Monitor and Automatic install switches](docs/screenshot.png)
+
+*The screenshot shows the development build, which disables installation. The Windows release supports both manual and automatic updates.*
 
 ## Features
 
@@ -19,6 +21,7 @@ A Windows app that keeps the software on a home media server up to date. It chec
 - Can start when you sign in to Windows, without an administrator prompt each time.
 - Minimizes to the notification area (system tray) so it can keep running in the background.
 - Light, dark, or system theme.
+- Press **Ctrl+Tab** to switch between Updates and Settings. When a tab has focus, you can also use the left and right arrow keys.
 
 Starting with version 0.4.8, Media Center Updater is written in Rust. It runs from a single `MediaCenterUpdater.exe` with no separate runtime to install. You can [build it from source](#building) or compare the [earlier C11 code](https://github.com/bommerts/Media-Center-Updater/tree/performance-c), [assembly code](https://github.com/bommerts/Media-Center-Updater/tree/bce8fafc7bb9445c47d135ff19038cf432fa7035) and [benchmark results](#comparison-on-windows-x64).
 

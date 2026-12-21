@@ -136,11 +136,11 @@ pub(crate) extern "system" fn app_key(id: i32) -> *const u16 {
 #[inline(never)]
 pub(crate) fn app_description(id: i32) -> *const u16 {
     match id {
-        APP_PLEX => w!("Your media library, always ready."),
-        APP_SABNZBD => w!("Keep your download manager current."),
-        APP_RADARR => w!("Movie collection management."),
-        APP_SONARR => w!("TV series collection management."),
-        _ => w!("Plex watchlist automation."),
+        APP_PLEX => w!("Media library and streaming"),
+        APP_SABNZBD => w!("Download manager"),
+        APP_RADARR => w!("Movie collection"),
+        APP_SONARR => w!("TV series collection"),
+        _ => w!("Plex watchlist automation"),
     }
 }
 
